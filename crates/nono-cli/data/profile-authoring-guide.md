@@ -1193,6 +1193,17 @@ Add `"loopback": true` (requires `network`) to let the command use TCP on the na
 
 Add `"mounts": true` to mask host IPC endpoints (`$XDG_RUNTIME_DIR`, the D-Bus system bus, container runtime sockets) and give the session a private `/tmp`. Paths the profile grants beneath a mask, including `unix_socket` grants, stay reachable. `"extra_masks": ["$HOME/.corp/agent.sock"]` adds masks (requires `mounts`); lists merge by deduplicated append, so no layer can remove a mask. `mounts` cannot be combined with `security.capability_elevation`.
 
+Use `read_only` to keep paths read-only inside a directory the profile makes writable, which Landlock alone cannot express. Typical entries are an agent's own settings and hooks, which decide what later sessions run:
+
+```json
+{
+  "filesystem": { "allow": ["$HOME/.my-agent"] },
+  "linux": { "isolate": { "read_only": ["$HOME/.my-agent/settings.json", "$HOME/.my-agent/hooks"] } }
+}
+```
+
+It does not need `mounts`. Every path must exist, and must not be reached through a symlink in a writable directory; both are startup errors. Commands of `command_policies` are bound by it too. The session ends if the host replaces a protected file, so prefer protecting a directory. `read_only` cannot be combined with `security.capability_elevation`, or with `mounts` in a profile that has `command_policies`.
+
 Network isolation does not block pathname Unix sockets (such as `/run/docker.sock`); use `mounts` to hide them or `linux.af_unix_mediation` to mediate them. Any filesystem grant beneath a mask is re-bound, so a read grant of a directory under `$XDG_RUNTIME_DIR` makes every socket in it connectable.
 
 #### Linux
