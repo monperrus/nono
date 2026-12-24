@@ -20,6 +20,8 @@ struct WhyContext {
     masked_paths: Vec<std::path::PathBuf>,
     /// Host paths the mount mask plan binds back over the masks.
     rebound_paths: Vec<std::path::PathBuf>,
+    /// Paths `linux.isolate.read_only` protects from every write grant.
+    read_only_paths: Vec<std::path::PathBuf>,
 }
 
 /// Resolve the proxy domain allowlist from a profile's network config.
@@ -188,13 +190,14 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
             Some(state) => {
                 let domain_endpoints = state.domain_endpoints.clone();
                 let pathname_socket_enforcement = state.pathname_socket_enforcement;
-                let (masked_paths, rebound_paths) = state
+                let (masked_paths, rebound_paths, read_only_paths) = state
                     .isolation
                     .as_ref()
                     .map(|isolation| {
                         (
                             isolation.masked_paths.clone(),
                             isolation.rebound_paths.clone(),
+                            isolation.read_only_paths.clone(),
                         )
                     })
                     .unwrap_or_default();
@@ -212,6 +215,7 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
                     command_policies: None,
                     masked_paths,
                     rebound_paths,
+                    read_only_paths,
                 }
             }
             None => {
@@ -266,18 +270,20 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
         // The same plan a launch would build from these grants, so a grant
         // that re-binds a path through a mask is answered as reachable.
         #[cfg(target_os = "linux")]
-        let (masked_paths, rebound_paths) = if profile.linux.isolate.mounts {
-            let workdir = nono::try_canonicalize(&workdir);
-            crate::isolation::mount_view(&crate::isolation::plan_mount_mask(
-                &profile.linux.isolate,
-                &caps,
-                &workdir,
-            )?)
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        let (masked_paths, rebound_paths, read_only_paths) =
+            if profile.linux.isolate.needs_mount_namespace() {
+                let workdir = nono::try_canonicalize(&workdir);
+                let view = crate::isolation::mount_view(&crate::isolation::plan_mount_mask(
+                    &profile.linux.isolate,
+                    &caps,
+                    &workdir,
+                )?);
+                (view.masked, view.rebound, view.read_only)
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            };
         #[cfg(not(target_os = "linux"))]
-        let (masked_paths, rebound_paths) = (Vec::new(), Vec::new());
+        let (masked_paths, rebound_paths, read_only_paths) = (Vec::new(), Vec::new(), Vec::new());
         WhyContext {
             caps,
             deny_policy: policy::EffectiveDenyPolicy::from_applied_bypasses(
@@ -292,6 +298,7 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
             command_policies,
             masked_paths,
             rebound_paths,
+            read_only_paths,
         }
     } else {
         let sandbox_args = sandbox_args_from_why(&args);
@@ -315,6 +322,7 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
             command_policies: None,
             masked_paths: Vec::new(),
             rebound_paths: Vec::new(),
+            read_only_paths: Vec::new(),
         }
     };
 
@@ -344,7 +352,10 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
                 suggested_flag: None,
                 endpoint_rules: None,
             },
-            None => query_path(path, op, &ctx.caps, ctx.deny_policy.bypass_paths())?,
+            None => match query_ext::query_read_only_path(path, op, &ctx.read_only_paths) {
+                Some(read_only) => read_only,
+                None => query_path(path, op, &ctx.caps, ctx.deny_policy.bypass_paths())?,
+            },
         };
         let result = apply_file_grant_staleness(
             result,
@@ -528,6 +539,31 @@ fn query_profile_path_lexically(
             }
             Ok(None) => {}
             Err(_) => return lexical_path_pending("sensitive path policy could not be loaded"),
+        }
+    }
+
+    if cfg!(target_os = "linux") && requested.contains(AccessMode::Write) {
+        for rule in &profile.linux.isolate.read_only {
+            match policy_rule_may_cover(rule, &path) {
+                Some(true) => {
+                    return QueryResult::Denied {
+                        reason: "isolation_read_only".into(),
+                        details: Some(format!(
+                            "Path is read-only on Linux by linux.isolate.read_only: {rule}"
+                        )),
+                        policy_source: Some("linux.isolate.read_only".into()),
+                        matching_capability: None,
+                        suggested_flag: None,
+                        endpoint_rules: None,
+                    };
+                }
+                Some(false) => {}
+                None => {
+                    return lexical_path_pending(
+                        "a linux.isolate.read_only entry needs path expansion",
+                    );
+                }
+            }
         }
     }
 

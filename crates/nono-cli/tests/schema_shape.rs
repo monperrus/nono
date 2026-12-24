@@ -1158,7 +1158,15 @@ fn test_schema_linux_isolate_config_matches_rust_model() {
     assert_schema_properties(
         &schema,
         "LinuxIsolateConfig",
-        &["network", "loopback", "ipc", "uts", "mounts", "extra_masks"],
+        &[
+            "network",
+            "loopback",
+            "ipc",
+            "uts",
+            "mounts",
+            "extra_masks",
+            "read_only",
+        ],
     );
 }
 
@@ -1175,6 +1183,10 @@ fn test_schema_validates_linux_isolate() {
     validator
         .validate(&phase_two)
         .unwrap_or_else(|e| panic!("linux.isolate.mounts should validate: {e}"));
+    let read_only = json!({ "linux": { "isolate": { "read_only": ["~/.agent/settings.json"] } } });
+    validator
+        .validate(&read_only)
+        .unwrap_or_else(|e| panic!("linux.isolate.read_only should validate: {e}"));
     // Unknown fields stay rejected, so a profile cannot believe it is
     // isolated by a field nono does not implement.
     let unknown = json!({ "linux": { "isolate": { "pid": true } } });

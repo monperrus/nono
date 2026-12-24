@@ -75,7 +75,8 @@ pub struct SandboxState {
 /// Linux namespace isolation in effect for a sandbox (NEP-0004).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IsolationState {
-    /// Requested namespaces, as `--isolate` names them (`net`, `mounts`, ...).
+    /// Requested isolation, as `--isolate` names it (`net`, `mounts`, ...),
+    /// plus `read_only` when the profile lists read-only paths.
     pub namespaces: Vec<String>,
     /// Host paths hidden by the mount mask, as the applied plan masks them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -84,6 +85,10 @@ pub struct IsolationState {
     /// them. Everything beneath a re-bound directory is reachable again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rebound_paths: Vec<PathBuf>,
+    /// Paths that are read-only with everything beneath them, whatever the
+    /// capabilities grant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_only_paths: Vec<PathBuf>,
 }
 
 /// Enforcement applied to pathname AF_UNIX operations for a running sandbox.

@@ -8,6 +8,10 @@
 //! the sandbox. The same happens when the host unmounts and remounts a path
 //! a mask covers, such as `/run/user/<uid>` at logout and login.
 //!
+//! A read-only path or a pinned directory is lost the same way: when the host
+//! atomically replaces a protected file, the new file is outside the
+//! read-only mount and the sandbox could write to it.
+//!
 //! [`MountMaskWatch`] pins the sandbox's mount namespace, records which mounts
 //! sit at or above each masked path once the masks are in place, and reports
 //! when that set changes. The sandboxed process holds no capabilities in that
@@ -46,13 +50,21 @@ pub struct MountMaskWatch {
     mountinfo: File,
     /// The sandbox's user namespace.
     userns: OwnedFd,
-    /// For each masked path, the mounts at or above it once masks were applied.
-    expected: Vec<(PathBuf, BTreeSet<MountKey>)>,
+    /// For each masked, read-only or pinned path, the mounts at or above it
+    /// once the plan was applied.
+    expected: Vec<Expected>,
+}
+
+#[derive(Debug)]
+struct Expected {
+    path: PathBuf,
+    is_mask: bool,
+    covering: BTreeSet<MountKey>,
 }
 
 impl MountMaskWatch {
     /// Pin the mount and user namespaces of `pid` and record the mounts that
-    /// cover each path `plan` masks.
+    /// cover each path `plan` masks, makes read-only or pins.
     ///
     /// Call it after the child has applied `plan` and before it runs any
     /// untrusted code, so the recorded state is the one nono created.
@@ -60,7 +72,7 @@ impl MountMaskWatch {
     /// # Errors
     ///
     /// Returns an error if the namespaces cannot be opened, the mount table
-    /// cannot be read, or a masked path has no mount in it.
+    /// cannot be read, or one of those paths has no mount in it.
     pub fn attach(pid: libc::pid_t, plan: &PreparedMountMask) -> Result<Self> {
         let mut mountinfo = File::open(format!("/proc/{pid}/mountinfo")).map_err(|error| {
             NonoError::SandboxInit(format!("cannot open the sandbox mount table: {error}"))
@@ -72,16 +84,20 @@ impl MountMaskWatch {
             .into();
         let table = read_table(&mut mountinfo)?;
         let mut expected = Vec::new();
-        for path in plan.masked_paths() {
+        for (path, is_mask) in plan.boundary_paths() {
             let covering = covering_mounts(&table, path);
-            // The mask itself is a mount at exactly this path.
+            // The plan put a mount at exactly this path.
             if !table.iter().any(|(point, _)| point == path) {
                 return Err(NonoError::SandboxInit(format!(
-                    "mount mask over {} is not in the sandbox mount table",
+                    "the mount over {} is not in the sandbox mount table",
                     path.display()
                 )));
             }
-            expected.push((path.to_path_buf(), covering));
+            expected.push(Expected {
+                path: path.to_path_buf(),
+                is_mask,
+                covering,
+            });
         }
         Ok(Self {
             mountinfo,
@@ -122,8 +138,9 @@ impl MountMaskWatch {
         Ok(ready > 0)
     }
 
-    /// Re-read the mount table and return the first masked path whose
-    /// covering mounts changed since [`attach`](Self::attach), or `None`.
+    /// Re-read the mount table and return the first masked, read-only or
+    /// pinned path whose covering mounts changed since
+    /// [`attach`](Self::attach), or `None`.
     ///
     /// # Errors
     ///
@@ -134,8 +151,16 @@ impl MountMaskWatch {
         Ok(self
             .expected
             .iter()
-            .find(|(path, expected)| covering_mounts(&table, path) != *expected)
-            .map(|(path, _)| path.clone()))
+            .find(|entry| covering_mounts(&table, &entry.path) != entry.covering)
+            .map(|entry| entry.path.clone()))
+    }
+
+    /// Whether the watched `path` is masked, rather than read-only or pinned.
+    #[must_use]
+    pub fn is_mask(&self, path: &Path) -> bool {
+        self.expected
+            .iter()
+            .any(|entry| entry.path == path && entry.is_mask)
     }
 
     /// Kill every process in the sandbox's user namespace, or in a user

@@ -47,6 +47,16 @@ pub(super) fn lock_listener_ownership() -> Result<MutexGuard<'static, ()>> {
         .map_err(|_| failure("listener ownership lock poisoned"))
 }
 
+/// Namespaces of an isolated session, for the mediated commands that the
+/// supervisor starts outside it.
+pub(crate) struct SessionNamespaces {
+    pub(crate) user: OwnedFd,
+    /// Joined by proxy-routed commands.
+    pub(crate) net: Option<OwnedFd>,
+    /// Joined by every command, so `linux.isolate.read_only` binds it too.
+    pub(crate) mnt: Option<OwnedFd>,
+}
+
 pub(super) struct Bootstrap {
     pub child: nix::unistd::Pid,
     pub network: Option<OwnedFd>,
@@ -58,8 +68,8 @@ pub(super) struct Bootstrap {
     pub mount_watch: Option<nono::MountMaskWatch>,
     /// In-namespace listeners for `ExecConfig::scoped_proxy_handles`, in the same order.
     pub scoped_bridges: Vec<OwnedFd>,
-    /// The child's user and network namespaces, which mediated commands join.
-    pub session_netns: Option<(OwnedFd, OwnedFd)>,
+    /// The child's namespaces that mediated commands join.
+    pub session_namespaces: Option<SessionNamespaces>,
 }
 
 pub(super) struct Command<'a> {
@@ -217,11 +227,7 @@ fn mount_failure(plan: &nono::PreparedMountMask, record: [u8; 7]) -> NonoError {
         .map_or("an unknown step", sandbox::MountMaskStep::describe);
     let index = u16::from_ne_bytes([record[1], record[2]]);
     let errno = i32::from_ne_bytes([record[3], record[4], record[5], record[6]]);
-    let action = if plan.operation_is_rebind(index) {
-        "re-binding granted path"
-    } else {
-        "masking"
-    };
+    let action = plan.operation_action(index).unwrap_or("mounting");
     let path = plan.operation_path(index).map_or_else(
         || String::from("<unknown path>"),
         |p| p.display().to_string(),
@@ -552,13 +558,19 @@ pub(super) fn spawn(
             // SAFETY: validated above; ports are distinct, so this is the only parent owner.
             scoped_bridges.push(unsafe { OwnedFd::from_raw_fd(fd) });
         }
-        let session_netns = if commands_join {
+        let commands_read_only = config.tool_sandbox_runtime.is_some()
+            && mount_mask.is_some_and(|plan| plan.read_only_paths().next().is_some());
+        let session_namespaces = if commands_join || commands_read_only {
             let open = |name: &str| {
                 std::fs::File::open(format!("/proc/{pid}/ns/{name}"))
                     .map_err(|_| failure("cannot open the child's namespaces"))
                     .and_then(|file| above_stdio(file.into()))
             };
-            Some((open("user")?, open("net")?))
+            Some(SessionNamespaces {
+                user: open("user")?,
+                net: commands_join.then(|| open("net")).transpose()?,
+                mnt: commands_read_only.then(|| open("mnt")).transpose()?,
+            })
         } else {
             None
         };
@@ -588,7 +600,7 @@ pub(super) fn spawn(
                 bridge,
                 mount_watch: None,
                 scoped_bridges,
-                session_netns,
+                session_namespaces,
             },
         ))
     })();

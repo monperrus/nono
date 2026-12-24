@@ -1987,6 +1987,7 @@ impl SandboxArgs {
             uts: has(IsolateNamespace::Uts),
             mounts: has(IsolateNamespace::Mounts),
             extra_masks: Vec::new(),
+            read_only: Vec::new(),
         }
     }
 }

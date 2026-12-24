@@ -7,6 +7,7 @@ use crate::command_policy::{
     ResolvedCommandBinary, ResolvedExecutableKind, classify_executable_shape,
     has_explicit_self_invocation_entry,
 };
+use crate::exec_strategy::SessionNamespaces;
 use crate::lineage_cgroup::LineageMarker;
 use crate::profile;
 use crate::tool_sandbox::command_policy_decision::CommandPolicyDecision;
@@ -130,8 +131,8 @@ struct ToolSandboxState {
     proxy_trust_bundle_paths: Vec<PathBuf>,
     scoped_proxy_env_vars: BTreeMap<String, Vec<(String, String)>>,
     reserved_proxy_ports: BTreeSet<u16>,
-    /// User and network namespaces of an isolated session, joined by eligible commands.
-    session_netns: std::sync::OnceLock<(OwnedFd, OwnedFd)>,
+    /// Namespaces of an isolated session, joined by eligible commands.
+    session_namespaces: std::sync::OnceLock<SessionNamespaces>,
     active_children: Mutex<HashMap<u32, ActiveChild>>,
     /// Attributes severed-ancestry callers to their spawning command. See `lineage_cgroup`.
     lineage: LineageMarker,
@@ -435,7 +436,7 @@ impl PreparedToolSandboxRuntime {
                 proxy_trust_bundle_paths: proxy_trust_bundle_paths.to_vec(),
                 scoped_proxy_env_vars: scoped_proxy_env_vars.clone(),
                 reserved_proxy_ports: reserved_proxy_ports.clone(),
-                session_netns: std::sync::OnceLock::new(),
+                session_namespaces: std::sync::OnceLock::new(),
                 active_children: Mutex::new(HashMap::new()),
                 lineage,
                 active_count: AtomicUsize::new(0),
@@ -474,10 +475,10 @@ impl PreparedToolSandboxRuntime {
         vec![("PATH".to_string(), self.inner.session_path.clone())]
     }
 
-    pub(crate) fn set_session_netns(&self, user: OwnedFd, net: OwnedFd) -> Result<()> {
-        self.inner.session_netns.set((user, net)).map_err(|_| {
+    pub(crate) fn set_session_namespaces(&self, namespaces: SessionNamespaces) -> Result<()> {
+        self.inner.session_namespaces.set(namespaces).map_err(|_| {
             NonoError::SandboxInit(
-                "command-mediation session network namespace is already set".to_string(),
+                "command-mediation session namespaces are already set".to_string(),
             )
         })
     }
@@ -933,7 +934,7 @@ fn prepare_launcher_command(
         .args(spec.argv.iter().skip(1).map(|arg| OsStr::from_bytes(arg)))
         .current_dir(OsStr::from_bytes(&spec.cwd))
         .env_clear();
-    install_session_netns_join(state, spec.session_netns, &mut command)?;
+    install_session_join(state, spec.session_netns, &spec.cwd, &mut command)?;
     for entry in &spec.env {
         let (name, value) = split_env_entry(entry).ok_or_else(|| {
             NonoError::SandboxInit("invalid command-mediation environment entry".into())
@@ -3692,7 +3693,11 @@ fn build_child_launch_spec_for_binary(
         stdio_mode: selected_stdio_mode(request).to_string(),
         stdio_limits: stdio_limits_from_policy(policy),
         caps: caps_to_spec(&caps),
-        session_netns: state.session_netns.get().is_some() && joins_session_netns(&caps),
+        session_netns: state
+            .session_namespaces
+            .get()
+            .is_some_and(|namespaces| namespaces.net.is_some())
+            && joins_session_netns(&caps),
         allowed_exec_paths,
         expected_dev: binary.dev,
         expected_ino: binary.ino,
@@ -4554,30 +4559,56 @@ fn joins_session_netns(caps: &CapabilitySet) -> bool {
         && caps.tcp_bind_ports().is_empty()
 }
 
-fn install_session_netns_join(
+/// Make the command join the session's namespaces before it runs: the network
+/// namespace when `join_net` is set, and the mount namespace whenever the
+/// session has one to join, so its read-only paths bind the command too.
+fn install_session_join(
     state: &ToolSandboxState,
-    join: bool,
+    join_net: bool,
+    cwd: &[u8],
     command: &mut Command,
 ) -> Result<()> {
-    if !join {
-        return Ok(());
+    let namespaces = state.session_namespaces.get();
+    let net = namespaces
+        .filter(|_| join_net)
+        .and_then(|namespaces| namespaces.net.as_ref())
+        .map(AsRawFd::as_raw_fd);
+    if join_net && net.is_none() {
+        return Err(NonoError::SandboxInit(
+            "command-mediation session network namespace is unavailable".to_string(),
+        ));
     }
-    let (user, net) = state
-        .session_netns
-        .get()
-        .map(|(user, net)| (user.as_raw_fd(), net.as_raw_fd()))
-        .ok_or_else(|| {
-            NonoError::SandboxInit(
-                "command-mediation session network namespace is unavailable".to_string(),
-            )
-        })?;
-    // SAFETY: setns is async-signal-safe; an error fails the spawn, so the command never runs outside the namespace.
+    let mnt = namespaces
+        .and_then(|namespaces| namespaces.mnt.as_ref())
+        .map(AsRawFd::as_raw_fd);
+    let Some(user) = namespaces
+        .filter(|_| net.is_some() || mnt.is_some())
+        .map(|namespaces| namespaces.user.as_raw_fd())
+    else {
+        return Ok(());
+    };
+    let cwd = std::ffi::CString::new(cwd).map_err(|_| {
+        NonoError::SandboxInit("command-mediation cwd contains a NUL byte".to_string())
+    })?;
+    // SAFETY: setns and chdir are async-signal-safe, and `cwd` was allocated before the fork; an error fails the
+    // spawn, so the command never runs outside the namespaces.
     unsafe {
         command.pre_exec(move || {
-            for (fd, kind) in [(user, libc::CLONE_NEWUSER), (net, libc::CLONE_NEWNET)] {
-                if libc::setns(fd, kind) != 0 {
+            for (fd, kind) in [
+                (Some(user), libc::CLONE_NEWUSER),
+                (net, libc::CLONE_NEWNET),
+                (mnt, libc::CLONE_NEWNS),
+            ] {
+                if let Some(fd) = fd
+                    && libc::setns(fd, kind) != 0
+                {
                     return Err(std::io::Error::last_os_error());
                 }
+            }
+            // Joining a mount namespace moves the process to its root. The
+            // cwd set before that referred to the host's writable mount.
+            if mnt.is_some() && libc::chdir(cwd.as_ptr()) != 0 {
+                return Err(std::io::Error::last_os_error());
             }
             Ok(())
         });
@@ -6584,7 +6615,7 @@ mod tests {
             proxy_trust_bundle_paths: Vec::new(),
             scoped_proxy_env_vars: BTreeMap::new(),
             reserved_proxy_ports: BTreeSet::new(),
-            session_netns: std::sync::OnceLock::new(),
+            session_namespaces: std::sync::OnceLock::new(),
             active_children: Mutex::new(HashMap::new()),
             lineage: LineageMarker::disabled_for_test(),
             active_count: AtomicUsize::new(0),
@@ -6794,8 +6825,8 @@ mod tests {
         let state =
             test_state_for_membership(PathBuf::from("/tmp/nono-tool-sandbox-test/supervisor.sock"));
         let mut command = Command::new("/bin/true");
-        assert!(install_session_netns_join(&state, false, &mut command).is_ok());
-        assert!(install_session_netns_join(&state, true, &mut command).is_err());
+        assert!(install_session_join(&state, false, b"/", &mut command).is_ok());
+        assert!(install_session_join(&state, true, b"/", &mut command).is_err());
     }
 
     #[test]
@@ -6830,11 +6861,15 @@ mod tests {
             let state = test_state_for_membership(PathBuf::from(
                 "/tmp/nono-tool-sandbox-test/supervisor.sock",
             ));
-            let netns = (open("user")?, open("net")?);
-            assert!(state.session_netns.set(netns).is_ok());
+            let namespaces = SessionNamespaces {
+                user: open("user")?,
+                net: Some(open("net")?),
+                mnt: None,
+            };
+            assert!(state.session_namespaces.set(namespaces).is_ok());
             let mut command = Command::new("/bin/readlink");
             command.arg("/proc/self/ns/net");
-            install_session_netns_join(&state, true, &mut command)?;
+            install_session_join(&state, true, b"/", &mut command)?;
             let output = command.output().map_err(NonoError::CommandExecution)?;
             assert!(output.status.success(), "{output:?}");
             Ok((

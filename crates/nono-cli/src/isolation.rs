@@ -73,6 +73,32 @@ pub(crate) fn validate_config(args: &SandboxArgs, prepared: &PreparedSandbox) ->
     let isolate = &prepared.isolate;
     reject_loopback_without_network(isolate).map_err(NonoError::ConfigParse)?;
     reject_masks_without_mounts(isolate).map_err(NonoError::ConfigParse)?;
+    if !isolate.read_only.is_empty() && prepared.capability_elevation {
+        return Err(NonoError::ConfigParse(
+            "linux.isolate.read_only cannot be combined with capability elevation: approved \
+             paths are opened by the supervisor outside the sandbox's mount namespace, where \
+             they are not read-only. Grant the paths up front instead."
+                .to_string(),
+        ));
+    }
+    // Mediated commands must run where the paths are read-only, so they join
+    // the session's mount namespace. The masks of `mounts` would hide what
+    // those commands are granted outside the session's own grants.
+    if !isolate.read_only.is_empty()
+        && isolate.mounts
+        && prepared
+            .command_policies
+            .as_ref()
+            .is_some_and(|policies| !policies.commands.is_empty())
+    {
+        return Err(NonoError::ConfigParse(
+            "linux.isolate.read_only and linux.isolate.mounts (--isolate mounts) cannot both be \
+             combined with command_policies: mediated commands join the session's mount \
+             namespace to keep the paths read-only, and the masks would hide paths that only \
+             those commands are granted. Use one of the two."
+                .to_string(),
+        ));
+    }
     if isolate.mounts && prepared.capability_elevation {
         return Err(NonoError::ConfigParse(
             "linux.isolate.mounts (--isolate mounts) cannot be combined with capability \
@@ -184,10 +210,15 @@ fn reject_masks_without_mounts(isolate: &LinuxIsolateConfig) -> std::result::Res
 /// grants keep working. A grant of a whole masked directory does not re-bind
 /// it; the directory stays masked.
 ///
+/// The masks apply only with `mounts`. Every `read_only` path is protected
+/// either way, and the directories above it that the child could otherwise
+/// rename are pinned.
+///
 /// # Errors
 ///
-/// Returns an error if an extra mask does not expand to an absolute path, or
-/// if any path cannot be prepared. Never drops a requested mask silently:
+/// Returns an error if an extra mask or a read-only path does not expand to an
+/// absolute path, if a read-only path cannot be protected, or if any path
+/// cannot be prepared. Never drops a requested mask silently:
 /// only masks whose path does not exist on this host are skipped.
 pub(crate) fn prepare_mount_mask(
     isolate: &LinuxIsolateConfig,
@@ -229,7 +260,12 @@ pub(crate) fn plan_mount_mask(
     caps: &CapabilitySet,
     workdir: &Path,
 ) -> Result<PreparedMountMask> {
-    let masks = mask_list(isolate, workdir)?;
+    let masks = if isolate.mounts {
+        mask_list(isolate, workdir)?
+    } else {
+        Vec::new()
+    };
+    let (read_only, pins) = read_only_list(isolate, caps, workdir)?;
     let rebinds: Vec<PathBuf> = caps
         .fs_capabilities()
         .iter()
@@ -240,16 +276,114 @@ pub(crate) fn plan_mount_mask(
                 .map(|cap| cap.resolved.clone()),
         )
         .collect();
-    PreparedMountMask::prepare(&masks, &rebinds)
+    PreparedMountMask::prepare_with_read_only(&masks, &rebinds, &read_only, &pins)
 }
 
-/// The masked and re-bound paths of `plan`, as the sandbox state records
-/// them and `nono why` reads them.
-pub(crate) fn mount_view(plan: &PreparedMountMask) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    (
-        plan.masked_paths().map(Path::to_path_buf).collect(),
-        plan.rebound_paths().map(Path::to_path_buf).collect(),
-    )
+/// The `read_only` paths, and the directories to pin for them.
+///
+/// A pin is needed on every directory above a protected path that the child
+/// may rename, which is one strictly beneath a directory it may write. The
+/// granted directory itself lies in one the child may not write.
+fn read_only_list(
+    isolate: &LinuxIsolateConfig,
+    caps: &CapabilitySet,
+    workdir: &Path,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let writable: Vec<&Path> = caps
+        .fs_capabilities()
+        .iter()
+        .filter(|cap| !cap.is_file && cap.access.contains(nono::AccessMode::Write))
+        .map(|cap| cap.resolved.as_path())
+        .collect();
+    let mut read_only = Vec::new();
+    let mut pins: Vec<PathBuf> = Vec::new();
+    for raw in &isolate.read_only {
+        let expanded = crate::profile::expand_vars(raw, workdir)?;
+        let path = resolve_protected(raw, &expanded, &writable)?;
+        for parent in path.ancestors().skip(1) {
+            let renameable = writable
+                .iter()
+                .any(|grant| parent != *grant && parent.starts_with(grant));
+            if renameable && !pins.iter().any(|pin| pin == parent) {
+                pins.push(parent.to_path_buf());
+            }
+        }
+        if !read_only.contains(&path) {
+            read_only.push(path);
+        }
+    }
+    Ok((read_only, pins))
+}
+
+/// Resolve a `read_only` entry to the canonical path to protect.
+///
+/// A symlink the child cannot change is followed. One in a directory it may
+/// write is refused: protecting the target would not keep the child from
+/// pointing the symlink somewhere else.
+fn resolve_protected(raw: &str, expanded: &Path, writable: &[&Path]) -> Result<PathBuf> {
+    use std::path::Component;
+    let refuse = |detail: String| {
+        NonoError::ConfigParse(format!(
+            "linux.isolate.read_only entry {raw:?} cannot be protected: {detail}"
+        ))
+    };
+    if !expanded.is_absolute() {
+        return Err(refuse(format!(
+            "it does not expand to an absolute path ({}); is a variable it uses unset?",
+            expanded.display()
+        )));
+    }
+    let mut resolved = PathBuf::from("/");
+    for component in expanded.components() {
+        let name = match component {
+            Component::RootDir | Component::CurDir => continue,
+            Component::Normal(name) => name,
+            _ => return Err(refuse("it contains `..`".to_string())),
+        };
+        let next = resolved.join(name);
+        let inspected = |error: std::io::Error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                refuse(format!(
+                    "{} does not exist. The sandboxed command could create it, so create it \
+                     first or remove the entry",
+                    next.display()
+                ))
+            } else {
+                refuse(format!("cannot inspect {}: {error}", next.display()))
+            }
+        };
+        let metadata = std::fs::symlink_metadata(&next).map_err(inspected)?;
+        if !metadata.file_type().is_symlink() {
+            resolved = next;
+            continue;
+        }
+        if writable.iter().any(|grant| resolved.starts_with(grant)) {
+            return Err(refuse(format!(
+                "{} is a symlink in a directory the sandboxed command may write, so the command \
+                 could replace it. Name the target instead, and do not rely on the symlink",
+                next.display()
+            )));
+        }
+        resolved = std::fs::canonicalize(&next).map_err(inspected)?;
+    }
+    Ok(resolved)
+}
+
+/// What a plan does to the paths of the host, as the sandbox state records it
+/// and `nono why` reads it.
+#[derive(Debug, Default)]
+pub(crate) struct MountView {
+    pub(crate) masked: Vec<PathBuf>,
+    pub(crate) rebound: Vec<PathBuf>,
+    pub(crate) read_only: Vec<PathBuf>,
+}
+
+pub(crate) fn mount_view(plan: &PreparedMountMask) -> MountView {
+    MountView {
+        masked: plan.masked_paths().map(Path::to_path_buf).collect(),
+        rebound: plan.rebound_paths().map(Path::to_path_buf).collect(),
+        read_only: plan.read_only_paths().map(Path::to_path_buf).collect(),
+    }
 }
 
 /// The mask that hides `path` in the sandbox, if any: the deepest masked or
@@ -401,7 +535,7 @@ pub(crate) fn prepare_namespaces(
         .loopback_tcp(isolate.loopback)
         .ipc(isolate.ipc)
         .uts(isolate.uts)
-        .mounts(isolate.mounts);
+        .mounts(isolate.needs_mount_namespace());
     if isolate.network {
         match caps.network_mode() {
             NetworkMode::AllowAll => {
@@ -500,7 +634,8 @@ fn likely_cause(stage: NamespaceProbeStage, errno: i32) -> String {
         return "the namespaces were created but mounting inside them was refused. A security \
                 module (AppArmor or SELinux mount rules) or a seccomp filter on nono that blocks \
                 the mount API (fsopen, fsmount, move_mount) can cause this. Run without \
-                linux.isolate.mounts, or allow mounts in unprivileged user namespaces."
+                linux.isolate.mounts and linux.isolate.read_only, or allow mounts in \
+                unprivileged user namespaces."
             .to_string();
     }
     if seccomp_filtered && stage == NamespaceProbeStage::Unshare {
@@ -808,6 +943,78 @@ mod tests {
         assert_eq!(
             plan.rebound_paths().collect::<Vec<_>>(),
             vec![granted.as_path()]
+        );
+    }
+
+    fn read_only(paths: &[&Path]) -> LinuxIsolateConfig {
+        LinuxIsolateConfig {
+            read_only: paths.iter().map(|p| p.display().to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn grant(path: &Path, access: nono::AccessMode) -> CapabilitySet {
+        let mut caps = CapabilitySet::new();
+        caps.add_fs(nono::FsCapability::new_dir(path, access).expect("grant"));
+        caps
+    }
+
+    #[test]
+    fn read_only_pins_only_the_directories_the_child_could_rename() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(tmp.path()).expect("canonical");
+        let file = root.join("conf").join("a").join("settings.json");
+        std::fs::create_dir_all(root.join("conf").join("a")).expect("mkdir");
+        std::fs::write(&file, b"{}").expect("file");
+        let isolate = read_only(&[&file]);
+        let pins = |caps: &CapabilitySet| {
+            let plan = plan_mount_mask(&isolate, caps, &root).expect("plan");
+            assert_eq!(plan.masked_paths().count(), 0, "no default masks");
+            assert_eq!(
+                plan.read_only_paths().collect::<Vec<_>>(),
+                vec![file.as_path()]
+            );
+            plan.pinned_paths()
+                .map(Path::to_path_buf)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pins(&grant(&root, nono::AccessMode::ReadWrite)),
+            vec![root.join("conf"), root.join("conf").join("a")]
+        );
+        assert_eq!(
+            pins(&grant(&root.join("conf"), nono::AccessMode::Write)),
+            vec![root.join("conf").join("a")]
+        );
+        assert!(pins(&grant(&root, nono::AccessMode::Read)).is_empty());
+    }
+
+    #[test]
+    fn read_only_refuses_what_the_child_could_replace() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(tmp.path()).expect("canonical");
+        let target = root.join("target");
+        let conf = root.join("conf");
+        let link = conf.join("link");
+        std::fs::create_dir(&target).expect("mkdir");
+        std::fs::create_dir(&conf).expect("mkdir");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        let writable = grant(&conf, nono::AccessMode::ReadWrite);
+        let refused = |path: &Path| {
+            plan_mount_mask(&read_only(&[path]), &writable, &root)
+                .expect_err("refused")
+                .to_string()
+        };
+        assert!(refused(&conf.join("missing")).contains("does not exist"));
+        assert!(refused(&link).contains("is a symlink"));
+        assert!(refused(Path::new("relative")).contains("absolute path"));
+        assert!(refused(&conf.join("..").join("target")).contains("`..`"));
+        // Without write access to its directory, the symlink is followed.
+        let readable = grant(&conf, nono::AccessMode::Read);
+        let plan = plan_mount_mask(&read_only(&[&link]), &readable, &root).expect("plan");
+        assert_eq!(
+            plan.read_only_paths().collect::<Vec<_>>(),
+            vec![target.as_path()]
         );
     }
 
