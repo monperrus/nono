@@ -187,41 +187,76 @@ fn a_working_directory_inside_the_grant_does_not_bypass_it() {
     assert_originals(&conf);
 }
 
+/// Tries each change in the working directory and prints `<name> done` or
+/// `<name> refused`.
+const CHANGES: &str = r#"
+import os
+def append(path): open(path, "a").write("x")
+for name, change in [
+    ("history", lambda: append("history")),
+    ("settings", lambda: append("settings.json")),
+    ("hook", lambda: append("hooks/new.sh")),
+    ("parent", lambda: os.rename("plugins", "plugins.old")),
+]:
+    try: change(); print(name, "done")
+    except OSError: print(name, "refused")
+print("cwd", os.getcwd())
+"#;
+
+/// Mediated commands start outside the session's namespaces, so they must join
+/// its mount namespace. A proxy-routed one joins its network namespace too.
 #[test]
 fn mediated_commands_are_bound_by_read_only() {
+    let Some(py) = ["/usr/bin/python3", "/usr/local/bin/python3"]
+        .into_iter()
+        .find(|path| Path::new(path).exists())
+    else {
+        eprintln!("skipping: no system python3 available");
+        return;
+    };
     let t = nono_test!("iso-ro-mediated");
+    let policies = |network: &str| {
+        format!(
+            r#"{network},"command_policies":{{"commands":{{"change":{{"executable":"{py}","sandbox":{{"fs_read":["/usr","/lib64","/etc","/proc","."],"fs_write":["."]{network}}}}}}}}}"#
+        )
+    };
+    let proxied = r#","network":{"allow_domain":["example.com"]}"#;
+    let script = format!("change -c '{CHANGES}'");
+    for (network, isolate) in [("", ""), (proxied, r#","network":true"#)] {
+        let conf = config_dir(&t);
+        let profile = t.write_profile(
+            "iso-read-only",
+            &profile_json(&conf, &policies(network), isolate),
+        );
+        let completed = run_in(&t, &profile, &conf, &script);
+        if host_unsupported(&completed) {
+            return;
+        }
+        if completed.stderr().contains("requires Landlock ABI V3+") {
+            eprintln!("skipping: the kernel does not support command mediation");
+            return;
+        }
+        let completed = completed.assert_success("the mediated command runs");
+        let expected = format!(
+            "history done\nsettings refused\nhook refused\nparent refused\ncwd {}\n",
+            conf.display()
+        );
+        assert_eq!(completed.stdout(), expected, "isolate: {isolate}");
+        assert_originals(&conf);
+    }
+    // The command's own policy does allow these changes.
     let conf = config_dir(&t);
-    let policies = r#","command_policies":{"commands":{"mediated-sh":{"executable":"/bin/sh","sandbox":{"fs_read":["."],"fs_write":["."]}}}}"#;
-    let script = "mediated-sh -c 'echo x > history && echo wrote; \
-                  echo x >> settings.json || echo refused-settings; \
-                  echo x > hooks/new.sh || echo refused-hooks; pwd'";
     let control = t.write_profile(
         "iso-control",
         &format!(
-            r#"{{"meta":{{"name":"iso-control"}},"filesystem":{{"allow":["{}"]}}{policies}}}"#,
-            conf.display()
+            r#"{{"meta":{{"name":"iso-control"}},"filesystem":{{"allow":["{}"]}}{}}}"#,
+            conf.display(),
+            policies("")
         ),
     );
-    let profile = t.write_profile("iso-read-only", &profile_json(&conf, policies, ""));
-    let completed = run_in(&t, &profile, &conf, script);
-    if host_unsupported(&completed) {
-        return;
-    }
-    if completed.stderr().contains("requires Landlock ABI V3+") {
-        eprintln!("skipping: the kernel does not support command mediation");
-        return;
-    }
-    completed
+    run_in(&t, &control, &conf, &script)
         .assert_success("the mediated command runs")
-        .assert_stdout_contains("wrote")
-        .assert_stdout_contains("refused-settings")
-        .assert_stdout_contains("refused-hooks")
-        .assert_stdout_contains(&conf.display().to_string());
-    assert_originals(&conf);
-    // The command's own policy does allow these writes.
-    run_in(&t, &control, &conf, script)
-        .assert_success("the mediated command runs")
-        .assert_stdout_contains("wrote")
+        .assert_stdout_contains("history done")
         .assert_stdout_lacks("refused");
 }
 
