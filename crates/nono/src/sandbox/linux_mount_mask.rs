@@ -15,6 +15,13 @@
 //! again at its original location, by bind-mounting the original inode onto a
 //! mount point created inside the mask's `tmpfs`.
 //!
+//! A read-only path is bound onto itself with `MOUNT_ATTR_RDONLY`, so the
+//! child can read it but not change it, whatever Landlock grants above it. A
+//! pin binds a directory onto itself without changing its access: a mount
+//! point cannot be renamed or removed, so pinning the directories above a
+//! read-only path keeps the child from moving them aside and putting a
+//! replacement at the same path.
+//!
 //! Preparation ([`PreparedMountMask::prepare`]) runs in the parent and may
 //! allocate. It validates every path, records the inode it must still be when
 //! the child opens it, orders the operations, and drops operations that would
@@ -27,6 +34,10 @@
 //! and checked against the device and inode the parent recorded, and every
 //! mount is attached to a descriptor with `move_mount(2)`. No mount syscall
 //! takes a path that could be swapped between check and use.
+//!
+//! A descriptor or working directory obtained before the plan is applied
+//! still refers to the mounts beneath it, so the caller must enter the
+//! child's working directory again afterwards.
 
 use super::linux::raw_errno;
 use crate::error::{NonoError, Result};
@@ -277,11 +288,46 @@ enum OperationKind {
     /// Bind the host inode at `target` back over a mask. `base` indexes the
     /// directory mask it lies beneath; `components` lead from that mask's
     /// root to `target`. `slot` indexes the pre-opened source descriptors.
+    /// `read_only` is set beneath a read-only path, whose protection a
+    /// re-bind from the host's mount would otherwise undo.
     Rebind {
         base: usize,
         components: Vec<CString>,
         slot: usize,
+        read_only: bool,
     },
+    /// Bind the path, and every mount beneath it, onto itself read-only.
+    ReadOnly,
+    /// Bind a directory onto itself so it cannot be renamed or removed.
+    Pin,
+}
+
+impl OperationKind {
+    /// Whether the operation hides the host contents at its path.
+    fn hides(&self) -> bool {
+        matches!(self, Self::MaskDirectory { .. } | Self::MaskFile)
+    }
+}
+
+/// What a planned path is requested as. The order is the application order at
+/// equal depth.
+#[derive(Debug, Clone, Copy)]
+enum Role<'a> {
+    Mask(&'a MountMask),
+    Rebind,
+    Pin,
+    ReadOnly,
+}
+
+impl Role<'_> {
+    fn rank(&self) -> u8 {
+        match self {
+            Self::Mask(_) => 0,
+            Self::Rebind => 1,
+            Self::Pin => 2,
+            Self::ReadOnly => 3,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -292,8 +338,8 @@ struct Operation {
     kind: OperationKind,
 }
 
-/// A validated, ordered set of mount masks and re-binds, ready to apply in a
-/// namespaced child without allocation.
+/// A validated, ordered set of mount masks, re-binds, read-only paths and pins,
+/// ready to apply in a namespaced child without allocation.
 ///
 /// Operations are ordered so that a path is masked before anything beneath it
 /// is re-bound, and a re-bind happens before anything beneath it is masked.
@@ -322,6 +368,31 @@ impl PreparedMountMask {
     /// cannot be inspected for a reason other than not existing, or a plan
     /// with more operations than can be reported.
     pub fn prepare(masks: &[MountMask], rebinds: &[PathBuf]) -> Result<Self> {
+        Self::prepare_with_read_only(masks, rebinds, &[], &[])
+    }
+
+    /// Like [`prepare`](Self::prepare), and also make each path in `read_only`
+    /// read-only with everything beneath it, and pin each directory in `pins`.
+    ///
+    /// A read-only path wins over a re-bind at or beneath it. A read-only path
+    /// or pin that a mask hides is dropped: the host path is not reachable.
+    /// So is a pin at or beneath a read-only path, which cannot be renamed.
+    ///
+    /// Renaming or hard-linking across the edge of a read-only path or a pin
+    /// fails with `EXDEV` in the child.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`prepare`](Self::prepare). A read-only path or
+    /// pin that does not exist or cannot be reached is an error too, never
+    /// skipped: the child might be able to create it. So is the filesystem
+    /// root, and a pin that is not a directory.
+    pub fn prepare_with_read_only(
+        masks: &[MountMask],
+        rebinds: &[PathBuf],
+        read_only: &[PathBuf],
+        pins: &[PathBuf],
+    ) -> Result<Self> {
         let mut skipped = Vec::new();
         let mut mask_entries: Vec<(PathBuf, &MountMask, Identity)> = Vec::new();
         for mask in masks {
@@ -377,27 +448,42 @@ impl PreparedMountMask {
         // and let the re-bind be judged against the masks above it.
         mask_entries.retain(|(mask, ..)| !rebind_entries.iter().any(|(path, _)| path == mask));
 
-        // Masks before re-binds at equal depth; shallower paths first.
-        let mut planned: Vec<(PathBuf, Identity, Option<&MountMask>)> = mask_entries
+        // Shallower paths first; at equal depth in the order of `Role::rank`.
+        let mut planned: Vec<(PathBuf, Identity, Role<'_>)> = mask_entries
             .into_iter()
-            .map(|(path, mask, identity)| (path, identity, Some(mask)))
+            .map(|(path, mask, identity)| (path, identity, Role::Mask(mask)))
             .chain(
                 rebind_entries
                     .into_iter()
-                    .map(|(path, identity)| (path, identity, None)),
+                    .map(|(path, identity)| (path, identity, Role::Rebind)),
             )
             .collect();
+        for path in read_only {
+            planned.push((path.clone(), inspect_required(path)?, Role::ReadOnly));
+        }
+        for path in pins {
+            let identity = inspect_required(path)?;
+            if !identity.is_dir {
+                return Err(NonoError::SandboxInit(format!(
+                    "only a directory can be pinned: {}",
+                    path.display()
+                )));
+            }
+            if !read_only.iter().any(|protected| path == protected) {
+                planned.push((path.clone(), identity, Role::Pin));
+            }
+        }
         planned.sort_by(|a, b| {
             let depth = |path: &Path| path.components().count();
             depth(&a.0)
                 .cmp(&depth(&b.0))
-                .then_with(|| b.2.is_some().cmp(&a.2.is_some()))
+                .then_with(|| a.2.rank().cmp(&b.2.rank()))
                 .then_with(|| a.0.cmp(&b.0))
         });
 
         let mut operations: Vec<Operation> = Vec::new();
         let mut sources = Vec::new();
-        for (path, identity, mask) in planned {
+        for (path, identity, role) in planned {
             // The deepest operation already applied at or above this path
             // decides what the child sees here.
             let covering = operations
@@ -405,13 +491,14 @@ impl PreparedMountMask {
                 .enumerate()
                 .filter(|(_, op)| path.starts_with(&op.path))
                 .max_by_key(|(_, op)| op.path.components().count());
-            let hidden_by = covering.and_then(|(index, op)| match op.kind {
-                OperationKind::MaskDirectory { .. } | OperationKind::MaskFile => Some(index),
-                OperationKind::Rebind { .. } => None,
-            });
+            let hidden_by = covering.and_then(|(index, op)| op.kind.hides().then_some(index));
+            let already_read_only =
+                covering.is_some_and(|(_, op)| matches!(op.kind, OperationKind::ReadOnly));
+            let already_pinned = covering
+                .is_some_and(|(_, op)| matches!(op.kind, OperationKind::Pin) && op.path == path);
             let target = c_path(&path)?;
-            match mask {
-                Some(mask) => {
+            match role {
+                Role::Mask(mask) => {
                     if hidden_by.is_some() {
                         continue;
                     }
@@ -439,7 +526,7 @@ impl PreparedMountMask {
                         kind,
                     });
                 }
-                None => {
+                Role::Rebind => {
                     let Some(base) = hidden_by else {
                         continue;
                     };
@@ -450,6 +537,9 @@ impl PreparedMountMask {
                         continue;
                     }
                     let components = relative_components(base_path, &path)?;
+                    let beneath_read_only = read_only
+                        .iter()
+                        .any(|protected| path.starts_with(protected));
                     operations.push(Operation {
                         path,
                         target,
@@ -458,9 +548,26 @@ impl PreparedMountMask {
                             base,
                             components,
                             slot: sources.len(),
+                            read_only: beneath_read_only,
                         },
                     });
                     sources.push(Cell::new(-1));
+                }
+                Role::Pin | Role::ReadOnly => {
+                    let is_pin = matches!(role, Role::Pin);
+                    if hidden_by.is_some() || already_read_only || (is_pin && already_pinned) {
+                        continue;
+                    }
+                    operations.push(Operation {
+                        path,
+                        target,
+                        identity,
+                        kind: if is_pin {
+                            OperationKind::Pin
+                        } else {
+                            OperationKind::ReadOnly
+                        },
+                    });
                 }
             }
         }
@@ -487,8 +594,34 @@ impl PreparedMountMask {
     pub fn masked_paths(&self) -> impl Iterator<Item = &Path> {
         self.operations
             .iter()
-            .filter(|op| !matches!(op.kind, OperationKind::Rebind { .. }))
+            .filter(|op| op.kind.hides())
             .map(|op| op.path.as_path())
+    }
+
+    /// Paths the plan makes read-only, in application order. A requested path
+    /// beneath another one, or hidden by a mask, is not listed.
+    pub fn read_only_paths(&self) -> impl Iterator<Item = &Path> {
+        self.operations
+            .iter()
+            .filter(|op| matches!(op.kind, OperationKind::ReadOnly))
+            .map(|op| op.path.as_path())
+    }
+
+    /// Directories the plan pins, in application order.
+    pub fn pinned_paths(&self) -> impl Iterator<Item = &Path> {
+        self.operations
+            .iter()
+            .filter(|op| matches!(op.kind, OperationKind::Pin))
+            .map(|op| op.path.as_path())
+    }
+
+    /// Every path whose mount is a security boundary, and whether that mount
+    /// is a mask. A re-bind is not one: losing it only hides the path.
+    pub(crate) fn boundary_paths(&self) -> impl Iterator<Item = (&Path, bool)> {
+        self.operations
+            .iter()
+            .filter(|op| !matches!(op.kind, OperationKind::Rebind { .. }))
+            .map(|op| (op.path.as_path(), op.kind.hides()))
     }
 
     /// Paths the plan re-binds through a mask, in application order.
@@ -520,6 +653,19 @@ impl PreparedMountMask {
         self.operations
             .get(usize::from(index))
             .is_some_and(|op| matches!(op.kind, OperationKind::Rebind { .. }))
+    }
+
+    /// What the operation at `index` does to its path, for diagnostics.
+    #[must_use]
+    pub fn operation_action(&self, index: u16) -> Option<&'static str> {
+        self.operations
+            .get(usize::from(index))
+            .map(|op| match op.kind {
+                OperationKind::MaskDirectory { .. } | OperationKind::MaskFile => "masking",
+                OperationKind::Rebind { .. } => "re-binding granted path",
+                OperationKind::ReadOnly => "making read-only",
+                OperationKind::Pin => "pinning the directory",
+            })
     }
 
     /// Apply the plan in the calling (child) process.
@@ -586,6 +732,7 @@ impl PreparedMountMask {
                     base,
                     components,
                     slot,
+                    read_only,
                 } => match (self.operations.get(*base), self.sources.get(*slot)) {
                     (Some(base), Some(source)) => rebind(
                         &base.target,
@@ -593,9 +740,12 @@ impl PreparedMountMask {
                         components,
                         source.get(),
                         op.identity.is_dir,
+                        *read_only,
                     ),
                     _ => Err((MountMaskStep::Open, libc::EINVAL)),
                 },
+                OperationKind::ReadOnly => bind_onto_itself(op, MOUNT_ATTR_RDONLY),
+                OperationKind::Pin => bind_onto_itself(op, 0),
             };
             if let Err((step, errno)) = step {
                 result = Err(RawMountMaskError::new(step, index as u16, errno));
@@ -668,6 +818,22 @@ fn inspect(path: &Path) -> Result<std::result::Result<Identity, MountSkipReason>
         ino: metadata.ino(),
         is_dir: metadata.is_dir(),
     }))
+}
+
+/// Inspect a path whose protection must not be skipped.
+fn inspect_required(path: &Path) -> Result<Identity> {
+    if path.parent().is_none() {
+        return Err(NonoError::SandboxInit(
+            "the filesystem root cannot be made read-only or pinned".to_string(),
+        ));
+    }
+    inspect(path)?.map_err(|reason| {
+        let cause = match reason {
+            MountSkipReason::Missing => "it does not exist",
+            _ => "it is not reachable by this user",
+        };
+        NonoError::SandboxInit(format!("cannot protect {}: {cause}", path.display()))
+    })
 }
 
 fn c_path(path: &Path) -> Result<CString> {
@@ -962,6 +1128,19 @@ fn mask_file(op: &Operation, null_fd: RawFd) -> StepResult<()> {
     result
 }
 
+/// Bind the host path of `op`, with every mount beneath it, onto itself and
+/// add `attributes` to the new mounts.
+fn bind_onto_itself(op: &Operation, attributes: u64) -> StepResult<()> {
+    let target = open_verified(&op.target, op.identity)?;
+    let result = clone_tree(target, true).and_then(|tree| {
+        let attached = set_attributes(tree, attributes, true).and_then(|()| attach(tree, target));
+        close(tree);
+        attached
+    });
+    close(target);
+    result
+}
+
 /// Create the mount point for a re-bind inside the base mask's tmpfs and bind
 /// the pre-opened source over it.
 fn rebind(
@@ -970,6 +1149,7 @@ fn rebind(
     components: &[CString],
     source: RawFd,
     is_dir: bool,
+    read_only: bool,
 ) -> StepResult<()> {
     let Some((leaf, parents)) = components.split_last() else {
         return Err((MountMaskStep::CreateMountPoint, libc::EINVAL));
@@ -1005,7 +1185,8 @@ fn rebind(
     close(dir);
     let target = target?;
     let result = clone_tree(source, true).and_then(|tree| {
-        let attached = set_attributes(tree, 0, true).and_then(|()| attach(tree, target));
+        let attributes = if read_only { MOUNT_ATTR_RDONLY } else { 0 };
+        let attached = set_attributes(tree, attributes, true).and_then(|()| attach(tree, target));
         close(tree);
         attached
     });
@@ -1176,6 +1357,87 @@ mod tests {
                 .expect("plan");
         // Not under any directory mask, so the host file stays visible as is.
         assert!(plan.is_empty());
+    }
+
+    #[test]
+    fn read_only_paths_and_pins_are_ordered_and_pruned() {
+        let base = dir();
+        let pinned = base.path().join("conf");
+        let hooks = pinned.join("hooks");
+        let nested = hooks.join("pre");
+        std::fs::create_dir_all(&nested).expect("mkdir");
+        let plan = PreparedMountMask::prepare_with_read_only(
+            &[],
+            &[],
+            &[nested.clone(), hooks.clone(), hooks.clone()],
+            &[pinned.clone(), pinned.clone(), hooks.clone(), nested],
+        )
+        .expect("plan");
+        assert_eq!(
+            plan.pinned_paths().collect::<Vec<_>>(),
+            vec![pinned.as_path()]
+        );
+        assert_eq!(
+            plan.read_only_paths().collect::<Vec<_>>(),
+            vec![hooks.as_path()]
+        );
+        assert_eq!(plan.masked_paths().count(), 0);
+        assert_eq!(plan.operation_path(0), Some(pinned.as_path()));
+        assert_eq!(plan.operation_action(1), Some("making read-only"));
+        assert_eq!(
+            plan.boundary_paths().collect::<Vec<_>>(),
+            vec![(pinned.as_path(), false), (hooks.as_path(), false)]
+        );
+    }
+
+    #[test]
+    fn read_only_wins_over_a_rebind_beneath_it_and_a_mask_hides_it() {
+        let base = dir();
+        let protected = base.path().join("protected");
+        let masked = protected.join("run");
+        let granted = masked.join("app");
+        let hidden = masked.join("hidden");
+        for path in [&granted, &hidden] {
+            std::fs::create_dir_all(path).expect("mkdir");
+        }
+        let plan = PreparedMountMask::prepare_with_read_only(
+            &[MountMask::new(&masked)],
+            std::slice::from_ref(&granted),
+            &[protected.clone(), hidden],
+            &[],
+        )
+        .expect("plan");
+        assert_eq!(
+            plan.read_only_paths().collect::<Vec<_>>(),
+            vec![protected.as_path()]
+        );
+        let rebind = plan.operations.iter().find(|op| op.path == granted);
+        assert!(matches!(
+            rebind.map(|op| &op.kind),
+            Some(OperationKind::Rebind {
+                read_only: true,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_protected_is_an_error() {
+        let base = dir();
+        let missing = [base.path().join("missing")];
+        let file = [base.path().join("file")];
+        std::fs::write(&file[0], b"").expect("file");
+        let root = [PathBuf::from("/")];
+        for (read_only, pins, expected) in [
+            (&missing[..], &[][..], "does not exist"),
+            (&[][..], &missing[..], "does not exist"),
+            (&root[..], &[][..], "root"),
+            (&[][..], &file[..], "only a directory"),
+        ] {
+            let error = PreparedMountMask::prepare_with_read_only(&[], &[], read_only, pins)
+                .expect_err(expected);
+            assert!(error.to_string().contains(expected), "{error}");
+        }
     }
 
     #[test]

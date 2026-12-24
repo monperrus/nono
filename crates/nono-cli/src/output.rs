@@ -553,7 +553,12 @@ pub fn print_isolation(isolate: &crate::profile::LinuxIsolateConfig, silent: boo
     } else {
         ""
     };
-    let detail = format!("user namespace{network}{mounts}");
+    let read_only = if isolate.read_only.is_empty() {
+        ""
+    } else {
+        "; read_only: listed paths stay read-only"
+    };
+    let detail = format!("user namespace{network}{mounts}{read_only}");
     eprintln!(
         "  {} {}",
         badge(" iso ", t.blue, BADGE_FG_DARK),
@@ -564,7 +569,8 @@ pub fn print_isolation(isolate: &crate::profile::LinuxIsolateConfig, silent: boo
     );
 }
 
-/// Print what the mount mask hides and which grants it re-binds (NEP-0004).
+/// Print what the mount mask hides, which grants it re-binds and which paths
+/// it makes read-only (NEP-0004).
 #[cfg(target_os = "linux")]
 pub fn print_mount_mask(plan: &nono::PreparedMountMask, silent: bool) {
     if silent {
@@ -578,19 +584,18 @@ pub fn print_mount_mask(plan: &nono::PreparedMountMask, silent: bool) {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let masked = join(plan.masked_paths().collect());
-    eprintln!(
-        "  {} {}",
-        badge(" iso ", t.blue, BADGE_FG_DARK),
-        fg(&format!("masked: {masked}"), t.subtext)
-    );
-    let rebound: Vec<_> = plan.rebound_paths().collect();
-    if !rebound.is_empty() {
-        eprintln!(
-            "  {} {}",
-            badge(" iso ", t.blue, BADGE_FG_DARK),
-            fg(&format!("re-bound grants: {}", join(rebound)), t.subtext)
-        );
+    for (label, paths) in [
+        ("masked", plan.masked_paths().collect::<Vec<_>>()),
+        ("re-bound grants", plan.rebound_paths().collect()),
+        ("read-only", plan.read_only_paths().collect()),
+    ] {
+        if !paths.is_empty() {
+            eprintln!(
+                "  {} {}",
+                badge(" iso ", t.blue, BADGE_FG_DARK),
+                fg(&format!("{label}: {}", join(paths)), t.subtext)
+            );
+        }
     }
 }
 

@@ -12,6 +12,8 @@
 
 #[cfg(target_os = "linux")]
 mod clone_files;
+#[cfg(target_os = "linux")]
+pub(crate) use clone_files::SessionNamespaces;
 pub(crate) mod env_sanitization;
 #[cfg(target_os = "linux")]
 mod supervisor_linux;
@@ -1578,9 +1580,12 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                             })
                     })
                     .and_then(|()| {
-                        match (bootstrap.session_netns.take(), config.tool_sandbox_runtime) {
-                            (Some((user, net)), Some(runtime)) => {
-                                runtime.set_session_netns(user, net)
+                        match (
+                            bootstrap.session_namespaces.take(),
+                            config.tool_sandbox_runtime,
+                        ) {
+                            (Some(namespaces), Some(runtime)) => {
+                                runtime.set_session_namespaces(namespaces)
                             }
                             _ => Ok(()),
                         }
@@ -3686,7 +3691,8 @@ impl Drop for MountWatchGuard {
 
 /// Run `watch` on its own thread until the guard drops. On a lost mask, or
 /// if the watch itself fails, every process in the sandbox is killed: the
-/// masks are a security boundary and are never silently given up.
+/// masks and read-only paths are a security boundary and are never silently
+/// given up.
 #[cfg(target_os = "linux")]
 fn spawn_mount_watch(mut watch: nono::MountMaskWatch) -> Result<MountWatchGuard> {
     use std::sync::atomic::Ordering;
@@ -3702,24 +3708,35 @@ fn spawn_mount_watch(mut watch: nono::MountMaskWatch) -> Result<MountWatchGuard>
                 if thread_stop.load(Ordering::SeqCst) {
                     return;
                 }
-                let reason = match waited.and_then(|_| watch.removed_mask()) {
+                let (reason, purpose) = match waited.and_then(|_| watch.removed_mask()) {
                     Ok(None) => continue,
-                    Ok(Some(path)) => format!(
-                        "the host removed the mount mask over {} (the path was deleted, \
-                         replaced or unmounted)",
-                        path.display()
+                    Ok(Some(path)) if watch.is_mask(&path) => (
+                        format!(
+                            "the host removed the mount mask over {} (the path was deleted, \
+                             replaced or unmounted)",
+                            path.display()
+                        ),
+                        "that host endpoint stays unreachable",
                     ),
-                    Err(error) => format!("the mount mask watch failed: {error}"),
+                    Ok(Some(path)) => (
+                        format!(
+                            "the host replaced {}, which linux.isolate.read_only protects (the \
+                             path was deleted, renamed over or unmounted)",
+                            path.display()
+                        ),
+                        "it cannot change the new one",
+                    ),
+                    Err(error) => (
+                        format!("the mount mask watch failed: {error}"),
+                        "masked and read-only paths stay protected",
+                    ),
                 };
                 if thread_stop.load(Ordering::SeqCst) {
                     return;
                 }
                 let killed = watch.terminate_sandbox();
                 warn!("{reason}; sandbox terminated ({killed:?})");
-                eprintln!(
-                    "\n  [nono] {reason}. The sandbox was terminated so that host endpoint stays \
-                     unreachable."
-                );
+                eprintln!("\n  [nono] {reason}. The sandbox was terminated so {purpose}.");
                 return;
             }
         });

@@ -802,7 +802,7 @@ Platform-specific groups use `_macos` or `_linux` suffixes by convention.
 
 **macOS (Seatbelt)** supports full deny-within-allow semantics. A group can allow `/Users` but deny `/Users/luke/.ssh` and the deny takes precedence.
 
-**Linux (Landlock)** is strictly allow-list. Deny groups are implemented as exclusion filters - broad allow groups that overlap deny paths will generate warnings. Avoid granting access to parent directories of deny paths on Linux.
+**Linux (Landlock)** is strictly allow-list. Deny groups are implemented as exclusion filters - broad allow groups that overlap deny paths will generate warnings. Avoid granting access to parent directories of deny paths on Linux. To keep a path readable but not writable inside a writable directory, use [`linux.isolate.read_only`](/cli/features/namespace-isolation#read-only-paths).
 
 ---
 

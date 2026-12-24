@@ -278,6 +278,37 @@ pub fn query_masked_unix_socket(
     })
 }
 
+/// Answer a path query for a path that `linux.isolate.read_only` protects.
+/// Reads are decided by the grants, so `None` for those and for paths that are
+/// not protected.
+#[must_use]
+pub fn query_read_only_path(
+    path: &Path,
+    requested: AccessMode,
+    read_only_paths: &[std::path::PathBuf],
+) -> Option<QueryResult> {
+    if !requested.contains(AccessMode::Write) {
+        return None;
+    }
+    let resolved = try_canonicalize(path);
+    let protected = read_only_paths
+        .iter()
+        .find(|protected| resolved.starts_with(protected))?;
+    Some(QueryResult::Denied {
+        reason: "isolation_read_only".to_string(),
+        details: Some(format!(
+            "{} is read-only in the sandbox: linux.isolate.read_only protects {}, whatever the \
+             filesystem grants allow",
+            resolved.display(),
+            protected.display()
+        )),
+        policy_source: Some("linux.isolate.read_only".to_string()),
+        matching_capability: None,
+        suggested_flag: None,
+        endpoint_rules: None,
+    })
+}
+
 pub fn query_unix_socket(
     path: &Path,
     op: nono::UnixSocketOp,

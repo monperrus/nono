@@ -2588,7 +2588,8 @@ pub struct LinuxConfig {
 /// Every field defaults off and is permanently opt-in. Boolean fields merge by
 /// logical OR across profile layers and the CLI, like `network.block`: any
 /// layer can turn a namespace on, and no layer can turn one off.
-/// `extra_masks` merges by deduplicated append, so no layer can remove a mask.
+/// `extra_masks` and `read_only` merge by deduplicated append, so no layer can
+/// remove a mask or a protected path.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LinuxIsolateConfig {
@@ -2616,6 +2617,11 @@ pub struct LinuxIsolateConfig {
     /// or inherited mask. Requires `mounts`. Paths support variable expansion.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_masks: Vec<String>,
+    /// Existing paths that stay read-only, with everything beneath them, even
+    /// where the profile grants write access. Implies a mount namespace, but
+    /// not the masks of `mounts`. Paths support variable expansion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_only: Vec<String>,
 }
 
 impl LinuxIsolateConfig {
@@ -2628,10 +2634,18 @@ impl LinuxIsolateConfig {
             && !self.uts
             && !self.mounts
             && self.extra_masks.is_empty()
+            && self.read_only.is_empty()
+    }
+
+    /// Whether the session needs its own mount namespace.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn needs_mount_namespace(&self) -> bool {
+        self.mounts || !self.read_only.is_empty()
     }
 
     /// OR-merge: the result requests every namespace either side requests,
-    /// and every mask either side lists.
+    /// and every mask and read-only path either side lists.
     #[must_use]
     pub fn merge(self, other: Self) -> Self {
         Self {
@@ -2641,6 +2655,7 @@ impl LinuxIsolateConfig {
             uts: self.uts || other.uts,
             mounts: self.mounts || other.mounts,
             extra_masks: dedup_append(&self.extra_masks, &other.extra_masks),
+            read_only: dedup_append(&self.read_only, &other.read_only),
         }
     }
 
@@ -2654,6 +2669,7 @@ impl LinuxIsolateConfig {
             (self.ipc, "ipc"),
             (self.uts, "uts"),
             (self.mounts, "mounts"),
+            (!self.read_only.is_empty(), "read_only"),
         ]
         .into_iter()
         .filter_map(|(on, label)| on.then_some(label))
@@ -8398,6 +8414,13 @@ mod tests {
         .expect("parse");
         let merged = merge_profiles(base, child);
         assert!(merged.linux.isolate.mounts, "child cannot drop mounts");
+        let read_only = |paths: &[&str]| LinuxIsolateConfig {
+            read_only: paths.iter().map(ToString::to_string).collect(),
+            ..Default::default()
+        };
+        let both = read_only(&["~/.a", "~/.b"]).merge(read_only(&["~/.b", "~/.c"]));
+        assert_eq!(both, read_only(&["~/.a", "~/.b", "~/.c"]));
+        assert!(!both.is_empty(), "read_only alone requests isolation");
         assert_eq!(
             merged.linux.isolate.extra_masks,
             vec!["/opt/a.sock", "/opt/b.sock", "/opt/c.sock"],
