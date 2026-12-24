@@ -772,7 +772,10 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
         if let Some(CapabilityStateFile { path, file, state }) = cap_file.as_mut()
             && let Some(isolation) = state.isolation.as_mut()
         {
-            (isolation.masked_paths, isolation.rebound_paths) = crate::isolation::mount_view(&plan);
+            let view = crate::isolation::mount_view(&plan);
+            isolation.masked_paths = view.masked;
+            isolation.rebound_paths = view.rebound;
+            isolation.read_only_paths = view.read_only;
             if let Err(error) = state.rewrite(file, path) {
                 warn!("cannot record the mount mask in the sandbox state file: {error}");
             }
@@ -1044,6 +1047,7 @@ fn write_capability_state_file(
             // Filled in from the applied plan once it is built.
             masked_paths: Vec::new(),
             rebound_paths: Vec::new(),
+            read_only_paths: Vec::new(),
         });
     }
 

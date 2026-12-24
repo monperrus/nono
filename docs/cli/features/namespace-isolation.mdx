@@ -40,6 +40,7 @@ Every request also creates a **user namespace**. It maps your own uid and gid to
 | IPC | `ipc` | SysV shared memory, semaphores, message queues, and POSIX message queues are not shared with the host. |
 | UTS | `uts` | Hostname changes inside the sandbox do not affect the host. |
 | Mount | `mounts` | Host IPC endpoints such as the D-Bus session bus and `docker.sock` are masked, and the sandbox gets a private `/tmp`. See [Mount masks](#mount-masks). |
+| Mount | `read_only` (profile only) | Listed paths stay read-only inside directories the sandbox may write. See [Read-only paths](#read-only-paths). |
 
 Network isolation closes some of the same classes as Landlock's scoping and network rules, but it does so on every kernel nono supports. Landlock abstract-socket scoping needs ABI V6 (Linux 6.12), and Landlock network rules cover TCP only.
 
@@ -114,6 +115,42 @@ The watch reacts to the kernel's mount-change notification. That fires when the 
 
 `mounts` cannot be combined with `security.capability_elevation`: approved paths are opened by the supervisor outside the sandbox's mount namespace and would bypass the masks.
 
+## Read-only paths
+
+Landlock only adds access: once a directory is writable, nothing beneath it can be made read-only again. That is a problem when an agent must write a directory that also holds files which decide what runs later, outside the sandbox. An agent needs `~/.my-agent` for its history, but a hook it adds to `~/.my-agent/settings.json` runs in your next session. `read_only` closes this:
+
+```json
+{
+  "filesystem": { "allow": ["$HOME/.my-agent"] },
+  "linux": {
+    "isolate": {
+      "read_only": ["$HOME/.my-agent/settings.json", "$HOME/.my-agent/hooks"]
+    }
+  }
+}
+```
+
+The command runs in a new mount namespace where each listed path is bound onto itself read-only. It can read the path, but it cannot write, replace, delete, rename or change the mode of it or of anything beneath it, whatever the filesystem grants allow. `read_only` does not add the masks or the private `/tmp` of `mounts`; use both if you want both.
+
+- **Commands of `command_policies` are bound too.** They join the sandbox's mount namespace.
+- **Directories above a protected path are pinned.** If the sandbox could rename `~/.my-agent/plugins`, it could put its own `plugins/config.json` in place of a protected one. Each directory between the write grant and the protected path therefore cannot be renamed or removed. Files in it stay writable.
+- **Moving files across the edge fails.** `rename` and `link` between a pinned directory and its surroundings fail with `EXDEV`, as between two filesystems. `mv` falls back to copying.
+- **Every path must exist.** The sandbox could create a missing one, so nono refuses to start. Create an empty file or directory first, or remove the entry.
+- **Symlinks the sandbox could repoint are refused.** A symlink in a directory the sandbox may write can be replaced, whatever its target allows. A symlink elsewhere is followed.
+
+**The host can replace a protected file.** Many programs save a file by writing a new one and renaming it over the old one. The new file is not covered by the mount, so nono ends the session, as it does for a lost mask:
+
+```
+[nono] the host replaced /home/me/.my-agent/settings.json, which linux.isolate.read_only protects (the path was deleted, renamed over or unmounted). The sandbox was terminated so it cannot change the new one.
+```
+
+As with masks, an atomic replacement leaves a window of a few milliseconds before the session ends. Editing the file in place, and any change beneath a protected directory, keeps the session running. Protect a directory rather than a file in it where you can.
+
+`nono why --path <path> --op write` reports when a path is protected.
+
+`read_only` cannot be combined with `security.capability_elevation`, for the same reason as `mounts`. It also cannot be combined with `mounts` when the profile has `command_policies`: those commands would then run behind the masks, without the paths only they are granted.
+
+
 ## Local servers on loopback
 
 By default an isolated command cannot use TCP even on its own loopback. nono's normal network rules still apply inside the namespace: `--block-net` denies TCP sockets, and proxied mode allows a connection only to the proxy port. Dev servers, test suites that listen on `127.0.0.1`, and language servers over TCP all fail.
@@ -156,7 +193,7 @@ Because the namespace has no other way out, the following combinations produce *
 
 ## Merging and precedence
 
-`linux.isolate` fields merge by logical OR across `extends`, packs, and the CLI. Any layer can turn a namespace on, and no layer can turn one off. `--isolate` adds to a profile's isolation; it cannot remove it. `extra_masks` lists merge by deduplicated append.
+`linux.isolate` fields merge by logical OR across `extends`, packs, and the CLI. Any layer can turn a namespace on, and no layer can turn one off. `--isolate` adds to a profile's isolation; it cannot remove it. `extra_masks` and `read_only` lists merge by deduplicated append, so no layer can remove an entry.
 
 ## Host requirements and failure
 
@@ -193,5 +230,7 @@ Where unprivileged user namespaces cannot be enabled, create the namespace outsi
 - **Kernel attack surface.** Unprivileged user namespaces expose more kernel code to the sandboxed process. See the [security model](/cli/internals/security-model#opt-in-namespace-isolation-linux).
 - **`loopback` is Linux-only.** On macOS a profile that relies on it for a local server still needs `network.listen_port`.
 - **Masks are fixed at launch.** A socket created under an unmasked path after the session starts is not masked, and a granted path that does not exist at launch cannot be re-bound. A host change that removes a mask ends the session (see above). The watch stops when the sandboxed command exits, so a background process that outlives the command is no longer protected by it.
+- **`read_only` protects paths, not inodes.** If the same file is also reachable through another writable path that existed before the session, such as a hard link or a bind mount, the sandbox can still change it there. On macOS `read_only` is ignored, like the rest of `linux.isolate`.
+- **`read_only` refuses some redirections.** nono does not start when stdin, stdout or stderr is a protected file, or any directory. They are opened outside the sandbox, so the command could reach the writable file through them.
 - **`mounts` hides GUI and agent sockets.** X11, Wayland and `ssh-agent` sockets under masked paths are unreachable unless granted.
 - **Not yet available:** a SOCKS5 route for non-HTTP TCP, and reverse forwarding for listen ports. These are planned under NEP-0004.
