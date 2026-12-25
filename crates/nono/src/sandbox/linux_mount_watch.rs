@@ -476,8 +476,15 @@ fn sandbox_holds(
         match process_holds(&process, id, mount_id) {
             Ok(false) => {}
             Ok(true) => return Ok(true),
-            // A process that ended holds nothing.
-            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {}
+            Err(error) if ended(&error) => {}
+            // The kernel refuses this for a process that is exiting, which
+            // holds nothing any more, and for one that is not dumpable, for a
+            // moment during exec or for good. That one may hold the file.
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                if !is_zombie(&process) {
+                    return Ok(true);
+                }
+            }
             Err(error) => {
                 return Err(NonoError::SandboxInit(format!(
                     "cannot inspect a sandboxed process: {error}"
@@ -492,18 +499,21 @@ fn process_holds(process: &Path, id: (u64, u64), mount_id: u64) -> std::io::Resu
     use std::os::unix::fs::MetadataExt;
     for fd in std::fs::read_dir(process.join("fd"))? {
         let fd = fd?;
-        // Follows the magic link to the open file. A failure means it was
-        // closed meanwhile, or is not a file.
-        let Ok(open) = std::fs::metadata(fd.path()) else {
-            continue;
+        let info = match std::fs::read_to_string(process.join("fdinfo").join(fd.file_name())) {
+            Ok(info) => info,
+            // Closed meanwhile.
+            Err(error) if ended(&error) => continue,
+            Err(error) => return Err(error),
         };
-        if (open.dev(), open.ino()) != id {
+        // Kernels since 5.14 give the inode too. Ruling a file out by it
+        // avoids a stat, which blocks on a file system that hangs.
+        let other_inode = fdinfo_field(&info, "ino:").is_some_and(|ino| ino != id.1);
+        if other_inode || fdinfo_field(&info, "mnt_id:") == Some(mount_id) {
             continue;
         }
-        let Ok(info) = std::fs::read_to_string(process.join("fdinfo").join(fd.file_name())) else {
-            continue;
-        };
-        if parse_mount_id(&info) != Some(mount_id) {
+        // Follows the magic link to the open file. A failure means that it was
+        // closed meanwhile, or is not a file.
+        if std::fs::metadata(fd.path()).is_ok_and(|open| (open.dev(), open.ino()) == id) {
             return Ok(true);
         }
     }
@@ -511,11 +521,32 @@ fn process_holds(process: &Path, id: (u64, u64), mount_id: u64) -> std::io::Resu
     Ok(maps_write_shared(&maps, id))
 }
 
-fn parse_mount_id(fdinfo: &str) -> Option<u64> {
+fn fdinfo_field(fdinfo: &str, name: &str) -> Option<u64> {
     fdinfo
         .lines()
-        .find_map(|line| line.strip_prefix("mnt_id:"))
+        .find_map(|line| line.strip_prefix(name))
         .and_then(|value| value.trim().parse().ok())
+}
+
+/// Whether reading `/proc` failed because the process or descriptor is gone.
+fn ended(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH))
+}
+
+/// Whether the process has exited, or is gone. It has then closed its files.
+fn is_zombie(process: &Path) -> bool {
+    match std::fs::read(process.join("stat")) {
+        Ok(stat) => stat_is_zombie(&stat),
+        Err(error) => ended(&error),
+    }
+}
+
+/// The state follows the command name, which may itself contain `) Z`.
+fn stat_is_zombie(stat: &[u8]) -> bool {
+    stat.iter()
+        .rposition(|byte| *byte == b')')
+        .and_then(|end| stat.get(end + 2))
+        .is_some_and(|state| matches!(state, b'Z' | b'X'))
 }
 
 /// Whether `/proc/<pid>/maps` has a shared, writable mapping of the file `id`.
@@ -667,9 +698,16 @@ mod tests {
         assert!(!maps_write_shared(maps, (device, 44)));
         assert!(!maps_write_shared(maps, (libc::makedev(0xfd, 2), 42)));
         assert_eq!(
-            parse_mount_id("pos:\t0\nflags:\t02\nmnt_id:\t31\n"),
+            fdinfo_field("pos:\t0\nflags:\t02\nmnt_id:\t31\n", "mnt_id:"),
             Some(31)
         );
+    }
+
+    #[test]
+    fn recognizes_an_exited_process() {
+        assert!(stat_is_zombie(b"12 (sh) Z 1 12 12 0"));
+        assert!(!stat_is_zombie(b"12 (a) Z b) S 1 12 12 0"));
+        assert!(!stat_is_zombie(b""));
     }
 
     #[test]

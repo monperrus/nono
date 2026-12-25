@@ -304,7 +304,7 @@ fn a_file_replaced_on_the_host_is_protected_again() {
     let t = nono_test!("iso-ro-replaced");
     let conf = config_dir(&t);
     // Reads the new file, tries to change it, and says that it is still alive.
-    let script = "touch started; until test -e go; do sleep 0.1; done; cat settings.json; \
+    let script = "touch started; until test -e go; do /bin/true; done; cat settings.json; \
         (echo x >> settings.json) 2>/dev/null && echo WRITTEN; \
         (echo x > own && mv own settings.json) 2>/dev/null && echo MOVED; \
         (rm -f settings.json) 2>/dev/null && echo REMOVED; \
