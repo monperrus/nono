@@ -38,8 +38,8 @@ use std::time::{Duration, Instant};
 const NS_GET_PARENT: libc::Ioctl = 0xb702;
 /// User namespaces nest at most 32 deep.
 const MAX_USERNS_DEPTH: usize = 33;
-/// Attempts to protect a file that keeps being replaced.
-const MAX_REPROTECT_ROUNDS: usize = 8;
+/// How long to try to protect a file that keeps being replaced.
+const REPROTECT_LIMIT: Duration = Duration::from_secs(2);
 /// How long the sandbox may keep a file open that it opened before the file
 /// was protected. A program that reloads its settings closes them at once.
 const HANDLE_GRACE: Duration = Duration::from_secs(2);
@@ -212,7 +212,8 @@ impl MountMaskWatch {
         else {
             return Ok(false);
         };
-        for _ in 0..MAX_REPROTECT_ROUNDS {
+        let deadline = Instant::now() + REPROTECT_LIMIT;
+        while Instant::now() < deadline {
             let replacement = Replacement::inspect(path)?;
             match protect_in(&self.userns, &self.mntns, &replacement)? {
                 0 => {}
@@ -243,24 +244,46 @@ impl MountMaskWatch {
             let mount_id = *mount_id;
             entry.covering = covering;
             entry.own = own;
-            return self.no_handle_remains(path, replacement.id(), mount_id);
+            return self.no_handle_remains(index, replacement.id(), mount_id);
         }
-        Ok(false)
+        Err(NonoError::SandboxInit(format!(
+            "{} keeps being replaced",
+            path.display()
+        )))
+    }
+
+    /// Whether the mount of the entry at `index` is gone since it was recorded.
+    fn detached(&mut self, index: usize) -> Result<bool> {
+        // The table is read only after a change: this runs for each process.
+        if !self.wait(0)? {
+            return Ok(false);
+        }
+        let table = read_table(&mut self.mountinfo)?;
+        let entry = &self.expected[index];
+        Ok(mounts_at(&table, &entry.path) != entry.own)
     }
 
     /// Wait until no sandboxed process holds the file `id` other than through
-    /// the mount `mount_id`, and the file has no other name.
-    fn no_handle_remains(&self, path: &Path, id: (u64, u64), mount_id: u64) -> Result<bool> {
+    /// the mount `mount_id`, and the file has no other name. Stops early when
+    /// the file is replaced again: it is then no longer the protected one, and
+    /// the next [`removed_mask`](Self::removed_mask) reports the new one.
+    fn no_handle_remains(&mut self, index: usize, id: (u64, u64), mount_id: u64) -> Result<bool> {
         use std::os::unix::fs::MetadataExt;
+        let path = self.expected[index].path.clone();
         let sandbox = identity(self.userns.as_raw_fd())?;
         let deadline = Instant::now() + HANDLE_GRACE;
         loop {
-            let other_name = match std::fs::symlink_metadata(path) {
+            let other_name = match std::fs::symlink_metadata(&path) {
                 Ok(now) => (now.dev(), now.ino()) == id && now.nlink() > 1,
                 // Gone already: the next check of the mounts reports it.
                 Err(_) => false,
             };
-            if !other_name && !sandbox_holds(sandbox, id, mount_id)? {
+            let mut replaced = false;
+            let held = sandbox_holds(sandbox, id, mount_id, || {
+                replaced = self.detached(index)?;
+                Ok(replaced)
+            })?;
+            if replaced || self.detached(index)? || !(other_name || held) {
                 return Ok(true);
             }
             if Instant::now() >= deadline {
@@ -423,8 +446,13 @@ fn protect_in(userns: &OwnedFd, mntns: &OwnedFd, replacement: &Replacement) -> R
 
 /// Whether a process in the user namespace `sandbox`, or below it, holds the
 /// file `id` open through another mount than `mount_id`, or has it mapped
-/// shared and writable.
-fn sandbox_holds(sandbox: (u64, u64), id: (u64, u64), mount_id: u64) -> Result<bool> {
+/// shared and writable. Gives up, with `false`, once `stop` returns `true`.
+fn sandbox_holds(
+    sandbox: (u64, u64),
+    id: (u64, u64),
+    mount_id: u64,
+    mut stop: impl FnMut() -> Result<bool>,
+) -> Result<bool> {
     let entries = std::fs::read_dir("/proc")
         .map_err(|error| NonoError::SandboxInit(format!("cannot list processes: {error}")))?;
     for entry in entries.flatten() {
@@ -434,6 +462,9 @@ fn sandbox_holds(sandbox: (u64, u64), id: (u64, u64), mount_id: u64) -> Result<b
             .is_some_and(|name| name.bytes().all(|b| b.is_ascii_digit()));
         if !is_process {
             continue;
+        }
+        if stop()? {
+            return Ok(false);
         }
         let process = entry.path();
         let Ok(userns) = File::open(process.join("ns/user")) else {

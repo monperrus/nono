@@ -3680,12 +3680,23 @@ fn stop_pty_relay(pty: &mut crate::pty_proxy::PtyProxy) {
 #[cfg(target_os = "linux")]
 struct MountWatchGuard {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Set before the watch kills the sandbox.
+    ending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(target_os = "linux")]
 impl Drop for MountWatchGuard {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        use std::sync::atomic::Ordering;
+        self.stop.store(true, Ordering::SeqCst);
+        // The session is over because the watch ended it: let it say why
+        // before nono exits.
+        if self.ending.load(Ordering::SeqCst)
+            && let Some(thread) = self.thread.take()
+        {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -3699,6 +3710,8 @@ fn spawn_mount_watch(mut watch: nono::MountMaskWatch) -> Result<MountWatchGuard>
     use std::sync::atomic::Ordering;
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let thread_stop = std::sync::Arc::clone(&stop);
+    let ending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let thread_ending = std::sync::Arc::clone(&ending);
     let spawned = std::thread::Builder::new()
         .name("nono-mount-watch".to_string())
         .spawn(move || {
@@ -3749,6 +3762,7 @@ fn spawn_mount_watch(mut watch: nono::MountMaskWatch) -> Result<MountWatchGuard>
                 if thread_stop.load(Ordering::SeqCst) {
                     return;
                 }
+                thread_ending.store(true, Ordering::SeqCst);
                 let killed = watch.terminate_sandbox();
                 warn!("{reason}; sandbox terminated ({killed:?})");
                 eprintln!("\n  [nono] {reason}. The sandbox was terminated so {purpose}.");
@@ -3757,10 +3771,14 @@ fn spawn_mount_watch(mut watch: nono::MountMaskWatch) -> Result<MountWatchGuard>
         });
     // Without the watch a host-side change could expose a masked socket, so
     // the caller ends the session instead of running unwatched.
-    spawned.map_err(|error| {
+    let thread = spawned.map_err(|error| {
         NonoError::SandboxInit(format!("cannot start the mount mask watch: {error}"))
     })?;
-    Ok(MountWatchGuard { stop })
+    Ok(MountWatchGuard {
+        stop,
+        ending,
+        thread: Some(thread),
+    })
 }
 
 #[cfg(target_os = "linux")]

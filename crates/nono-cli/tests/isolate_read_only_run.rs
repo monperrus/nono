@@ -310,7 +310,8 @@ fn a_file_replaced_on_the_host_is_protected_again() {
         (rm -f settings.json) 2>/dev/null && echo REMOVED; \
         echo x > history && echo alive";
     let completed = session_running(&t, &conf, script, || {
-        for n in 1..=20 {
+        // Faster than one replacement can be handled, then one on its own.
+        for n in 1..=1000 {
             replace(&conf, "settings.json", &format!("new {n}\n"));
         }
         std::thread::sleep(std::time::Duration::from_millis(700));
