@@ -3689,8 +3689,9 @@ impl Drop for MountWatchGuard {
     }
 }
 
-/// Run `watch` on its own thread until the guard drops. On a lost mask, or
-/// if the watch itself fails, every process in the sandbox is killed: the
+/// Run `watch` on its own thread until the guard drops. A read-only file that
+/// the host replaced is protected again. On a lost mask, or if that or the
+/// watch itself fails, every process in the sandbox is killed: the
 /// masks and read-only paths are a security boundary and are never silently
 /// given up.
 #[cfg(target_os = "linux")]
@@ -3718,14 +3719,28 @@ fn spawn_mount_watch(mut watch: nono::MountMaskWatch) -> Result<MountWatchGuard>
                         ),
                         "that host endpoint stays unreachable",
                     ),
-                    Ok(Some(path)) => (
-                        format!(
-                            "the host replaced {}, which linux.isolate.read_only protects (the \
-                             path was deleted, renamed over or unmounted)",
-                            path.display()
-                        ),
-                        "it cannot change the new one",
-                    ),
+                    Ok(Some(path)) => {
+                        let detail = match watch.reprotect(&path) {
+                            Ok(true) => {
+                                info!(
+                                    "the host replaced {}; the new file is read-only too",
+                                    path.display()
+                                );
+                                continue;
+                            }
+                            Ok(false) => "it could still be written".to_string(),
+                            Err(error) => error.to_string(),
+                        };
+                        (
+                            format!(
+                                "the host replaced {}, which linux.isolate.read_only protects \
+                                 (the path was deleted, renamed over or unmounted), and the new \
+                                 one could not be protected: {detail}",
+                                path.display()
+                            ),
+                            "it cannot change the new one",
+                        )
+                    }
                     Err(error) => (
                         format!("the mount mask watch failed: {error}"),
                         "masked and read-only paths stay protected",

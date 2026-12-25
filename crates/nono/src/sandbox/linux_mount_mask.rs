@@ -697,6 +697,13 @@ impl PreparedMountMask {
             })
     }
 
+    /// Whether the plan makes exactly `path` read-only and it is a file.
+    pub(crate) fn is_read_only_file(&self, path: &Path) -> bool {
+        self.operations.iter().any(|op| {
+            op.path == path && matches!(op.kind, OperationKind::ReadOnly) && !op.identity.is_dir
+        })
+    }
+
     /// Paths the plan re-binds through a mask, in application order.
     pub fn rebound_paths(&self) -> impl Iterator<Item = &Path> {
         self.operations
@@ -1286,6 +1293,49 @@ fn bind_onto_itself(op: &Operation, attributes: u64) -> StepResult<()> {
     });
     close(target);
     result
+}
+
+/// A file that replaced a read-only one, prepared so that a forked child can
+/// protect it without allocation.
+pub(crate) struct Replacement {
+    op: Operation,
+}
+
+impl Replacement {
+    /// Record the file that is at `path` now.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is none, or if it is not a regular file.
+    pub(crate) fn inspect(path: &Path) -> Result<Self> {
+        let identity = inspect_required(path)?;
+        let is_file = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file());
+        if identity.is_dir || !is_file {
+            return Err(NonoError::SandboxInit(format!(
+                "{} is no longer a regular file",
+                path.display()
+            )));
+        }
+        Ok(Self {
+            op: Operation {
+                path: path.to_path_buf(),
+                target: c_path(path)?,
+                identity,
+                kind: OperationKind::ReadOnly,
+            },
+        })
+    }
+
+    /// Device and inode of the file.
+    pub(crate) fn id(&self) -> (u64, u64) {
+        (self.op.identity.dev, self.op.identity.ino)
+    }
+
+    /// Bind the file onto itself read-only, in the caller's mount namespace.
+    /// Raw syscalls only, like [`PreparedMountMask::apply_raw`].
+    pub(crate) fn protect_raw(&self) -> std::result::Result<(), (MountMaskStep, i32)> {
+        bind_onto_itself(&self.op, MOUNT_ATTR_RDONLY)
+    }
 }
 
 /// Create the mount point for a re-bind inside the base mask's tmpfs and bind

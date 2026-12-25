@@ -1202,7 +1202,7 @@ Use `read_only` to keep paths read-only inside a directory the profile makes wri
 }
 ```
 
-It does not need `mounts`. Every path must exist, and must not be reached through a symlink in a writable directory; both are startup errors. Commands of `command_policies` are bound by it too. The session ends if the host replaces a protected file, so prefer protecting a directory. `read_only` cannot be combined with `security.capability_elevation`, or with `mounts` in a profile that has `command_policies`.
+It does not need `mounts`. Every path must exist, and must not be reached through a symlink in a writable directory; both are startup errors. Commands of `command_policies` are bound by it too. A file that the host replaces is protected again; the session ends if the host deletes one or replaces a protected directory. `read_only` cannot be combined with `security.capability_elevation`, or with `mounts` in a profile that has `command_policies`.
 
 Use `pts` to let the session create terminals (`script`, Python's `pty`, tests of terminal programs) without reaching those of other sessions. It mounts a new, empty `/dev/pts` with its own `/dev/ptmx`; grant both:
 

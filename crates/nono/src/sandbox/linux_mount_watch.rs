@@ -10,7 +10,9 @@
 //!
 //! A read-only path or a pinned directory is lost the same way: when the host
 //! atomically replaces a protected file, the new file is outside the
-//! read-only mount and the sandbox could write to it.
+//! read-only mount and the sandbox could write to it. Programs save their
+//! settings that way, so [`MountMaskWatch::reprotect`] makes the new file
+//! read-only in its turn.
 //!
 //! [`MountMaskWatch`] pins the sandbox's mount namespace, records which mounts
 //! sit at or above each masked path once the masks are in place, and reports
@@ -19,7 +21,7 @@
 //! [`MountMaskWatch::terminate_sandbox`] kills every process in the sandbox's
 //! user namespace and in any user namespace nested below it.
 
-use super::linux_mount_mask::PreparedMountMask;
+use super::linux_mount_mask::{PreparedMountMask, Replacement};
 use crate::error::{NonoError, Result};
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -27,6 +29,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// `NS_GET_PARENT` from `linux/nsfs.h`: `_IO(0xb7, 0x2)`.
 ///
@@ -35,6 +38,12 @@ use std::path::{Path, PathBuf};
 const NS_GET_PARENT: libc::Ioctl = 0xb702;
 /// User namespaces nest at most 32 deep.
 const MAX_USERNS_DEPTH: usize = 33;
+/// Attempts to protect a file that keeps being replaced.
+const MAX_REPROTECT_ROUNDS: usize = 8;
+/// How long the sandbox may keep a file open that it opened before the file
+/// was protected. A program that reloads its settings closes them at once.
+const HANDLE_GRACE: Duration = Duration::from_secs(2);
+const HANDLE_POLL: Duration = Duration::from_millis(20);
 /// Rounds of scanning and killing before giving up on a forking sandbox.
 const MAX_KILL_ROUNDS: usize = 64;
 
@@ -50,6 +59,8 @@ pub struct MountMaskWatch {
     mountinfo: File,
     /// The sandbox's user namespace.
     userns: OwnedFd,
+    /// The sandbox's mount namespace.
+    mntns: OwnedFd,
     /// For each masked, read-only or pinned path, the mounts at or above it
     /// once the plan was applied.
     expected: Vec<Expected>,
@@ -59,7 +70,11 @@ pub struct MountMaskWatch {
 struct Expected {
     path: PathBuf,
     is_mask: bool,
+    /// A read-only file, which can be protected again when it is replaced.
+    is_file: bool,
     covering: BTreeSet<MountKey>,
+    /// Those of `covering` that are mounted at exactly `path`.
+    own: BTreeSet<MountKey>,
 }
 
 impl MountMaskWatch {
@@ -82,12 +97,18 @@ impl MountMaskWatch {
                 NonoError::SandboxInit(format!("cannot open the sandbox user namespace: {error}"))
             })?
             .into();
+        let mntns: OwnedFd = File::open(format!("/proc/{pid}/ns/mnt"))
+            .map_err(|error| {
+                NonoError::SandboxInit(format!("cannot open the sandbox mount namespace: {error}"))
+            })?
+            .into();
         let table = read_table(&mut mountinfo)?;
         let mut expected = Vec::new();
         for (path, is_mask) in plan.boundary_paths() {
             let covering = covering_mounts(&table, path);
             // The plan put a mount at exactly this path.
-            if !table.iter().any(|(point, _)| point == path) {
+            let own = mounts_at(&table, path);
+            if own.is_empty() {
                 return Err(NonoError::SandboxInit(format!(
                     "the mount over {} is not in the sandbox mount table",
                     path.display()
@@ -96,12 +117,15 @@ impl MountMaskWatch {
             expected.push(Expected {
                 path: path.to_path_buf(),
                 is_mask,
+                is_file: plan.is_read_only_file(path),
                 covering,
+                own,
             });
         }
         Ok(Self {
             mountinfo,
             userns,
+            mntns,
             expected,
         })
     }
@@ -161,6 +185,89 @@ impl MountMaskWatch {
         self.expected
             .iter()
             .any(|entry| entry.path == path && entry.is_mask)
+    }
+
+    /// Make the file that replaced the read-only file `path` read-only in its
+    /// turn, and return whether `path` is protected again.
+    ///
+    /// `false` means that the caller must end the session: `path` is no
+    /// read-only file, no longer exists or is another type of file, another
+    /// mount changed too, or the sandbox can still write to the new file. It
+    /// can when it opened the file, or made a hard link to it, before the file
+    /// was protected; the program that replaced it may have written it in a
+    /// directory that is writable in the sandbox.
+    ///
+    /// What the sandbox wrote to the new file before that is not detected, and
+    /// neither is an `O_PATH` descriptor that is in flight in a Unix socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be protected or the sandbox cannot
+    /// be inspected. Callers must then end the session too.
+    pub fn reprotect(&mut self, path: &Path) -> Result<bool> {
+        let Some(index) = self
+            .expected
+            .iter()
+            .position(|entry| entry.path == path && entry.is_file)
+        else {
+            return Ok(false);
+        };
+        for _ in 0..MAX_REPROTECT_ROUNDS {
+            let replacement = Replacement::inspect(path)?;
+            match protect_in(&self.userns, &self.mntns, &replacement)? {
+                0 => {}
+                // Replaced again since it was inspected.
+                libc::ESTALE | libc::ENOENT => continue,
+                errno => {
+                    return Err(NonoError::SandboxInit(format!(
+                        "cannot make the new {} read-only: {}",
+                        path.display(),
+                        std::io::Error::from_raw_os_error(errno)
+                    )));
+                }
+            }
+            let table = read_table(&mut self.mountinfo)?;
+            let own = mounts_at(&table, path);
+            let covering = covering_mounts(&table, path);
+            let entry = &mut self.expected[index];
+            let above = |all: &BTreeSet<MountKey>, own: &BTreeSet<MountKey>| {
+                all.difference(own).cloned().collect::<BTreeSet<_>>()
+            };
+            if above(&covering, &own) != above(&entry.covering, &entry.own) {
+                return Ok(false);
+            }
+            // Replaced again since it was protected.
+            let Some((mount_id, _)) = own.iter().next().filter(|_| own.len() == 1) else {
+                continue;
+            };
+            let mount_id = *mount_id;
+            entry.covering = covering;
+            entry.own = own;
+            return self.no_handle_remains(path, replacement.id(), mount_id);
+        }
+        Ok(false)
+    }
+
+    /// Wait until no sandboxed process holds the file `id` other than through
+    /// the mount `mount_id`, and the file has no other name.
+    fn no_handle_remains(&self, path: &Path, id: (u64, u64), mount_id: u64) -> Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let sandbox = identity(self.userns.as_raw_fd())?;
+        let deadline = Instant::now() + HANDLE_GRACE;
+        loop {
+            let other_name = match std::fs::symlink_metadata(path) {
+                Ok(now) => (now.dev(), now.ino()) == id && now.nlink() > 1,
+                // Gone already: the next check of the mounts reports it.
+                Err(_) => false,
+            };
+            if !other_name && !sandbox_holds(sandbox, id, mount_id)? {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(HANDLE_POLL);
+        }
     }
 
     /// Kill every process in the sandbox's user namespace, or in a user
@@ -249,6 +356,154 @@ fn covering_mounts(table: &[(PathBuf, MountKey)], path: &Path) -> BTreeSet<Mount
         .filter(|(point, _)| path.starts_with(point))
         .map(|(_, key)| key.clone())
         .collect()
+}
+
+/// Mounts whose mount point is exactly `path`.
+fn mounts_at(table: &[(PathBuf, MountKey)], path: &Path) -> BTreeSet<MountKey> {
+    table
+        .iter()
+        .filter(|(point, _)| point == path)
+        .map(|(_, key)| key.clone())
+        .collect()
+}
+
+/// Protect `replacement` inside the given namespaces, and return the errno, or
+/// 0. A process with several threads cannot join a user namespace, so a child
+/// does it.
+fn protect_in(userns: &OwnedFd, mntns: &OwnedFd, replacement: &Replacement) -> Result<i32> {
+    let namespaces = [
+        (userns.as_raw_fd(), libc::CLONE_NEWUSER),
+        (mntns.as_raw_fd(), libc::CLONE_NEWNS),
+    ];
+    // No exit signal, so that no other thread's waitpid(-1) reaps the child.
+    // SAFETY: a fork-like clone without a new stack; the child makes raw
+    // syscalls only and never returns.
+    let pid = unsafe { libc::syscall(libc::SYS_clone, 0, 0, 0, 0, 0) };
+    if pid == 0 {
+        let mut errno = 0;
+        for (fd, kind) in namespaces {
+            // SAFETY: scalar arguments; the descriptors are open.
+            if errno == 0 && unsafe { libc::syscall(libc::SYS_setns, fd, kind) } != 0 {
+                errno = super::linux::raw_errno();
+            }
+        }
+        if errno == 0 {
+            errno = replacement.protect_raw().err().map_or(0, |(_, e)| e);
+        }
+        // Linux errnos of these calls fit in an exit status.
+        // SAFETY: ends the child without running the parent's exit handlers.
+        unsafe { libc::syscall(libc::SYS_exit_group, errno) };
+        // SAFETY: exit_group does not return.
+        unsafe { std::hint::unreachable_unchecked() }
+    }
+    let failed = |what: &str| {
+        NonoError::SandboxInit(format!(
+            "cannot protect a replaced file: {what}: {}",
+            std::io::Error::last_os_error()
+        ))
+    };
+    if pid < 0 {
+        return Err(failed("clone"));
+    }
+    let mut status = 0;
+    // SAFETY: `status` is live stack storage; `pid` is our own child.
+    while unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::__WALL) } < 0 {
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return Err(failed("waitpid"));
+        }
+    }
+    if libc::WIFEXITED(status) {
+        Ok(libc::WEXITSTATUS(status))
+    } else {
+        Err(NonoError::SandboxInit(
+            "cannot protect a replaced file: the helper was killed".to_string(),
+        ))
+    }
+}
+
+/// Whether a process in the user namespace `sandbox`, or below it, holds the
+/// file `id` open through another mount than `mount_id`, or has it mapped
+/// shared and writable.
+fn sandbox_holds(sandbox: (u64, u64), id: (u64, u64), mount_id: u64) -> Result<bool> {
+    let entries = std::fs::read_dir("/proc")
+        .map_err(|error| NonoError::SandboxInit(format!("cannot list processes: {error}")))?;
+    for entry in entries.flatten() {
+        let is_process = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.bytes().all(|b| b.is_ascii_digit()));
+        if !is_process {
+            continue;
+        }
+        let process = entry.path();
+        let Ok(userns) = File::open(process.join("ns/user")) else {
+            continue;
+        };
+        if !within_userns(userns.into(), sandbox) {
+            continue;
+        }
+        match process_holds(&process, id, mount_id) {
+            Ok(false) => {}
+            Ok(true) => return Ok(true),
+            // A process that ended holds nothing.
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {}
+            Err(error) => {
+                return Err(NonoError::SandboxInit(format!(
+                    "cannot inspect a sandboxed process: {error}"
+                )));
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn process_holds(process: &Path, id: (u64, u64), mount_id: u64) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    for fd in std::fs::read_dir(process.join("fd"))? {
+        let fd = fd?;
+        // Follows the magic link to the open file. A failure means it was
+        // closed meanwhile, or is not a file.
+        let Ok(open) = std::fs::metadata(fd.path()) else {
+            continue;
+        };
+        if (open.dev(), open.ino()) != id {
+            continue;
+        }
+        let Ok(info) = std::fs::read_to_string(process.join("fdinfo").join(fd.file_name())) else {
+            continue;
+        };
+        if parse_mount_id(&info) != Some(mount_id) {
+            return Ok(true);
+        }
+    }
+    let maps = std::fs::read(process.join("maps"))?;
+    Ok(maps_write_shared(&maps, id))
+}
+
+fn parse_mount_id(fdinfo: &str) -> Option<u64> {
+    fdinfo
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))
+        .and_then(|value| value.trim().parse().ok())
+}
+
+/// Whether `/proc/<pid>/maps` has a shared, writable mapping of the file `id`.
+fn maps_write_shared(maps: &[u8], id: (u64, u64)) -> bool {
+    let device = format!("{:02x}:{:02x}", libc::major(id.0), libc::minor(id.0));
+    let inode = id.1.to_string();
+    maps.split(|byte| *byte == b'\n').any(|line| {
+        let mut fields = line
+            .split(|byte| *byte == b' ')
+            .filter(|field| !field.is_empty());
+        let _range = fields.next();
+        let shared = fields
+            .next()
+            .is_some_and(|perms| perms.get(1) == Some(&b'w') && perms.get(3) == Some(&b's'));
+        let _offset = fields.next();
+        shared
+            && fields.next() == Some(device.as_bytes())
+            && fields.next() == Some(inode.as_bytes())
+    })
 }
 
 fn identity(fd: RawFd) -> Result<(u64, u64)> {
@@ -368,6 +623,22 @@ mod tests {
         // A sibling path is not an ancestor.
         let docker = covering_mounts(&table, Path::new("/run/docker.sock"));
         assert!(docker.iter().all(|(id, _)| *id != 41 && *id != 90));
+    }
+
+    #[test]
+    fn finds_shared_writable_mappings_of_a_file() {
+        let maps = b"7f00-7f01 rw-s 00000000 fd:01 42    /home/u/settings.json\n\
+            7f02-7f03 r--s 00000000 fd:01 43    /home/u/read\n\
+            7f04-7f05 rw-p 00000000 fd:01 44    /home/u/private\n";
+        let device = libc::makedev(0xfd, 1);
+        assert!(maps_write_shared(maps, (device, 42)));
+        assert!(!maps_write_shared(maps, (device, 43)));
+        assert!(!maps_write_shared(maps, (device, 44)));
+        assert!(!maps_write_shared(maps, (libc::makedev(0xfd, 2), 42)));
+        assert_eq!(
+            parse_mount_id("pos:\t0\nflags:\t02\nmnt_id:\t31\n"),
+            Some(31)
+        );
     }
 
     #[test]

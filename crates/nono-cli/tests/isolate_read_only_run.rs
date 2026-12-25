@@ -263,10 +263,20 @@ fn mediated_commands_are_bound_by_read_only() {
 /// Start a long session, run `change` on the host once it is up, and return
 /// how the session ended.
 fn session_during(t: &NonoTest, conf: &Path, change: impl FnOnce()) -> Option<Completed> {
+    session_running(t, conf, "touch started && exec sleep 5", change)
+}
+
+/// The same with `script`, which creates `started` once it is ready.
+fn session_running(
+    t: &NonoTest,
+    conf: &Path,
+    script: &str,
+    change: impl FnOnce(),
+) -> Option<Completed> {
     let profile = t.write_profile("iso-read-only", &profile_json(conf, "", ""));
     let marker = conf.join("started");
     let completed = std::thread::scope(|scope| {
-        let run = scope.spawn(|| run_in(t, &profile, conf, "touch started && exec sleep 5"));
+        let run = scope.spawn(|| run_in(t, &profile, conf, script));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !marker.exists() && !run.is_finished() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -283,18 +293,78 @@ fn session_during(t: &NonoTest, conf: &Path, change: impl FnOnce()) -> Option<Co
     Some(completed)
 }
 
+/// Replace `name` the way programs save their settings.
+fn replace(conf: &Path, name: &str, content: &str) {
+    std::fs::write(conf.join("tmp"), content).expect("write");
+    std::fs::rename(conf.join("tmp"), conf.join(name)).expect("rename");
+}
+
 #[test]
-fn replacing_a_protected_file_on_the_host_ends_the_session() {
+fn a_file_replaced_on_the_host_is_protected_again() {
     let t = nono_test!("iso-ro-replaced");
     let conf = config_dir(&t);
-    let completed = session_during(&t, &conf, || {
-        std::fs::write(conf.join("tmp"), b"new\n").expect("write");
-        std::fs::rename(conf.join("tmp"), conf.join("settings.json")).expect("rename");
+    // Reads the new file, tries to change it, and says that it is still alive.
+    let script = "touch started; sleep 4; cat settings.json; \
+        (echo x >> settings.json) 2>/dev/null && echo WRITTEN; \
+        (echo x > own && mv own settings.json) 2>/dev/null && echo MOVED; \
+        (rm -f settings.json) 2>/dev/null && echo REMOVED; \
+        echo x > history && echo alive";
+    let completed = session_running(&t, &conf, script, || {
+        for n in 1..=20 {
+            replace(&conf, "settings.json", &format!("new {n}\n"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        replace(&conf, "settings.json", "last\n");
     });
     if let Some(completed) = completed {
-        completed
-            .assert_failure("the new file is outside the read-only mount")
-            .assert_stderr_contains("settings.json, which linux.isolate.read_only protects");
+        let completed = completed.assert_success("the session goes on");
+        assert_eq!(completed.stdout(), "last\nalive\n");
+        let content = std::fs::read_to_string(conf.join("settings.json")).expect("read");
+        assert_eq!(content, "last\n");
+    }
+}
+
+#[test]
+fn a_session_that_holds_the_new_file_is_ended() {
+    let t = nono_test!("iso-ro-held");
+    // The host writes the new file next to the old one, where the session can
+    // get hold of it before the rename.
+    for hold in ["exec 3<>new", "exec 3<new", "ln new alias"] {
+        let conf = config_dir(&t);
+        std::fs::write(conf.join("new"), b"new\n").expect("write");
+        let script = format!("{hold} && touch started && sleep 8");
+        let completed = session_running(&t, &conf, &script, || {
+            std::fs::rename(conf.join("new"), conf.join("settings.json")).expect("rename");
+        });
+        if let Some(completed) = completed {
+            completed
+                .assert_failure(hold)
+                .assert_stderr_contains("it could still be written");
+        }
+        std::fs::remove_dir_all(&conf).expect("clean up");
+    }
+}
+
+#[test]
+fn a_deleted_file_or_replaced_directory_ends_the_session() {
+    let t = nono_test!("iso-ro-gone");
+    for directory in [false, true] {
+        let conf = config_dir(&t);
+        let name = if directory { "hooks" } else { "settings.json" };
+        let completed = session_during(&t, &conf, || {
+            if directory {
+                std::fs::rename(conf.join("hooks"), conf.join("old")).expect("rename");
+                std::fs::create_dir(conf.join("hooks")).expect("mkdir");
+            } else {
+                std::fs::remove_file(conf.join(name)).expect("remove");
+            }
+        });
+        if let Some(completed) = completed {
+            completed
+                .assert_failure("the path is outside the read-only mount")
+                .assert_stderr_contains(&format!("{name}, which linux.isolate.read_only protects"));
+        }
+        std::fs::remove_dir_all(&conf).expect("clean up");
     }
 }
 

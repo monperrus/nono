@@ -138,13 +138,17 @@ The command runs in a new mount namespace where each listed path is bound onto i
 - **Every path must exist.** The sandbox could create a missing one, so nono refuses to start. Create an empty file or directory first, or remove the entry.
 - **Symlinks the sandbox could repoint are refused.** A symlink in a directory the sandbox may write can be replaced, whatever its target allows. A symlink elsewhere is followed.
 
-**The host can replace a protected file.** Many programs save a file by writing a new one and renaming it over the old one. The new file is not covered by the mount, so nono ends the session, as it does for a lost mask:
+**The host can replace a protected file.** Many programs save a file by writing a new one and renaming it over the old one. The mount does not cover the new file, so nono binds that one read-only too, and the session goes on. It ends the session when that is not enough:
+
+- the file was deleted, or is no longer a regular file;
+- a protected directory itself was replaced;
+- the sandbox still holds the new file two seconds later, through a descriptor, a writable mapping or a hard link that it got before the file was protected.
 
 ```
-[nono] the host replaced /home/me/.my-agent/settings.json, which linux.isolate.read_only protects (the path was deleted, renamed over or unmounted). The sandbox was terminated so it cannot change the new one.
+[nono] the host replaced /home/me/.my-agent/settings.json, which linux.isolate.read_only protects (the path was deleted, renamed over or unmounted), and the new one could not be protected: it could still be written. The sandbox was terminated so it cannot change the new one.
 ```
 
-As with masks, an atomic replacement leaves a window of a few milliseconds before the session ends. Editing the file in place, and any change beneath a protected directory, keeps the session running. Protect a directory rather than a file in it where you can.
+For a few milliseconds after a replacement, the sandbox can write to the new file, and nono does not detect that it did. The same holds before the rename, if the new file is written in a directory the sandbox may write. Editing the file in place, and any change beneath a protected directory, leaves no such window. Protect a directory rather than a file in it where you can.
 
 `nono why --path <path> --op write` reports when a path is protected.
 
