@@ -558,7 +558,12 @@ pub fn print_isolation(isolate: &crate::profile::LinuxIsolateConfig, silent: boo
     } else {
         "; read_only: listed paths stay read-only"
     };
-    let detail = format!("user namespace{network}{mounts}{read_only}");
+    let pts = if isolate.pts {
+        "; pts: private /dev/pts and /dev/ptmx"
+    } else {
+        ""
+    };
+    let detail = format!("user namespace{network}{mounts}{read_only}{pts}");
     eprintln!(
         "  {} {}",
         badge(" iso ", t.blue, BADGE_FG_DARK),

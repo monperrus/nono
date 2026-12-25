@@ -81,6 +81,29 @@ pub(crate) fn validate_config(args: &SandboxArgs, prepared: &PreparedSandbox) ->
                 .to_string(),
         ));
     }
+    if isolate.pts && prepared.capability_elevation {
+        return Err(NonoError::ConfigParse(
+            "linux.isolate.pts (--isolate pts) cannot be combined with capability elevation: \
+             approved paths are opened by the supervisor outside the sandbox's mount namespace, \
+             where /dev/pts holds the host's terminals. Grant the paths up front instead."
+                .to_string(),
+        ));
+    }
+    if isolate.pts
+        && isolate.mounts
+        && prepared
+            .command_policies
+            .as_ref()
+            .is_some_and(|policies| !policies.commands.is_empty())
+    {
+        return Err(NonoError::ConfigParse(
+            "linux.isolate.pts and linux.isolate.mounts (--isolate mounts) cannot both be \
+             combined with command_policies: mediated commands join the session's mount \
+             namespace to share its terminals, and the masks would hide paths that only those \
+             commands are granted. Use one of the two."
+                .to_string(),
+        ));
+    }
     // Mediated commands must run where the paths are read-only, so they join
     // the session's mount namespace. The masks of `mounts` would hide what
     // those commands are granted outside the session's own grants.
@@ -276,7 +299,12 @@ pub(crate) fn plan_mount_mask(
                 .map(|cap| cap.resolved.clone()),
         )
         .collect();
-    PreparedMountMask::prepare_with_read_only(&masks, &rebinds, &read_only, &pins)
+    let plan = PreparedMountMask::prepare_with_read_only(&masks, &rebinds, &read_only, &pins)?;
+    if isolate.pts {
+        plan.with_private_pts()
+    } else {
+        Ok(plan)
+    }
 }
 
 /// The `read_only` paths, and the directories to pin for them.

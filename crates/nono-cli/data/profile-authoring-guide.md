@@ -1204,6 +1204,17 @@ Use `read_only` to keep paths read-only inside a directory the profile makes wri
 
 It does not need `mounts`. Every path must exist, and must not be reached through a symlink in a writable directory; both are startup errors. Commands of `command_policies` are bound by it too. The session ends if the host replaces a protected file, so prefer protecting a directory. `read_only` cannot be combined with `security.capability_elevation`, or with `mounts` in a profile that has `command_policies`.
 
+Use `pts` to let the session create terminals (`script`, Python's `pty`, tests of terminal programs) without reaching those of other sessions. It mounts a new, empty `/dev/pts` with its own `/dev/ptmx`; grant both:
+
+```json
+{
+  "filesystem": { "allow": ["/dev/pts"], "allow_file": ["/dev/ptmx"] },
+  "linux": { "isolate": { "pts": true } }
+}
+```
+
+Without `pts`, the same grants open every terminal of the user. It does not need `mounts`, and has the same two restrictions as `read_only`.
+
 Network isolation does not block pathname Unix sockets (such as `/run/docker.sock`); use `mounts` to hide them or `linux.af_unix_mediation` to mediate them. Any filesystem grant beneath a mask is re-bound, so a read grant of a directory under `$XDG_RUNTIME_DIR` makes every socket in it connectable.
 
 #### Linux

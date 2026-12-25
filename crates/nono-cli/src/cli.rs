@@ -1973,6 +1973,8 @@ pub enum IsolateNamespace {
     Uts,
     /// Mount namespace masking host IPC endpoints, with a private /tmp.
     Mounts,
+    /// Private terminals: a new /dev/pts and /dev/ptmx.
+    Pts,
 }
 
 #[cfg(target_os = "linux")]
@@ -1988,6 +1990,7 @@ impl SandboxArgs {
             mounts: has(IsolateNamespace::Mounts),
             extra_masks: Vec::new(),
             read_only: Vec::new(),
+            pts: has(IsolateNamespace::Pts),
         }
     }
 }

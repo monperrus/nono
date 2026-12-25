@@ -53,7 +53,8 @@ pub(crate) struct SessionNamespaces {
     pub(crate) user: OwnedFd,
     /// Joined by proxy-routed commands.
     pub(crate) net: Option<OwnedFd>,
-    /// Joined by every command, so `linux.isolate.read_only` binds it too.
+    /// Joined by every command, so `linux.isolate.read_only` and
+    /// `linux.isolate.pts` bind it too.
     pub(crate) mnt: Option<OwnedFd>,
 }
 
@@ -558,9 +559,11 @@ pub(super) fn spawn(
             // SAFETY: validated above; ports are distinct, so this is the only parent owner.
             scoped_bridges.push(unsafe { OwnedFd::from_raw_fd(fd) });
         }
-        let commands_read_only = config.tool_sandbox_runtime.is_some()
-            && mount_mask.is_some_and(|plan| plan.read_only_paths().next().is_some());
-        let session_namespaces = if commands_join || commands_read_only {
+        let commands_share_mounts = config.tool_sandbox_runtime.is_some()
+            && mount_mask.is_some_and(|plan| {
+                plan.read_only_paths().next().is_some() || plan.has_private_pts()
+            });
+        let session_namespaces = if commands_join || commands_share_mounts {
             let open = |name: &str| {
                 std::fs::File::open(format!("/proc/{pid}/ns/{name}"))
                     .map_err(|_| failure("cannot open the child's namespaces"))
@@ -569,7 +572,7 @@ pub(super) fn spawn(
             Some(SessionNamespaces {
                 user: open("user")?,
                 net: commands_join.then(|| open("net")).transpose()?,
-                mnt: commands_read_only.then(|| open("mnt")).transpose()?,
+                mnt: commands_share_mounts.then(|| open("mnt")).transpose()?,
             })
         } else {
             None

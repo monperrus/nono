@@ -740,6 +740,11 @@
           "items": { "type": "string" },
           "default": [],
           "description": "Existing files or directories that stay read-only, with everything beneath them, even where the profile grants write access. Runs in a new user + mount namespace, without the masks and private /tmp of mounts. Commands of command_policies are bound by it too. The directories between a write grant and a protected path cannot be renamed or removed, and rename or link across them fails with EXDEV. A path that does not exist, or that is reached through a symlink the command could replace, is a startup error. If the host deletes or replaces a protected path during the session, nono terminates the sandbox. Supports variable expansion ($HOME, $WORKDIR, ...). Cannot be combined with security.capability_elevation, or with mounts together with command_policies."
+        },
+        "pts": {
+          "type": "boolean",
+          "default": false,
+          "description": "Give the session terminals of its own: a new, empty /dev/pts with its own /dev/ptmx, in a new user + mount namespace. Grants of /dev/pts and /dev/ptmx, which are still needed to create terminals, then reach only terminals that the session creates, and never those of other sessions. The session keeps the terminal it starts in, but not its name. Commands of command_policies share the private terminals. Cannot be combined with security.capability_elevation, or with mounts together with command_policies."
         }
       }
     },

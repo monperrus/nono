@@ -22,6 +22,10 @@
 //! read-only path keeps the child from moving them aside and putting a
 //! replacement at the same path.
 //!
+//! Private terminals ([`PreparedMountMask::with_private_pts`]) are a new
+//! `devpts` instance over `/dev/pts`, with its own `ptmx` over `/dev/ptmx`. It
+//! holds only the terminals that the child creates.
+//!
 //! Preparation ([`PreparedMountMask::prepare`]) runs in the parent and may
 //! allocate. It validates every path, records the inode it must still be when
 //! the child opens it, orders the operations, and drops operations that would
@@ -69,6 +73,8 @@ const MS_PRIVATE: u64 = 1 << 18;
 /// permissions.
 const MOUNTPOINT_DIR_MODE: libc::mode_t = 0o755;
 const MOUNTPOINT_FILE_MODE: libc::mode_t = 0o600;
+const DEV_PTS: &str = "/dev/pts";
+const DEV_PTMX: &str = "/dev/ptmx";
 /// Upper bound on operations, so failure records can carry an index in u16.
 const MAX_OPERATIONS: usize = 4096;
 
@@ -181,6 +187,8 @@ pub enum MountMaskStep {
     SetAttributes,
     /// Attaching the new mount over its target.
     Attach,
+    /// Creating the private `devpts` instance.
+    CreateDevpts,
 }
 
 impl MountMaskStep {
@@ -195,6 +203,7 @@ impl MountMaskStep {
             Self::CloneTree => 5,
             Self::SetAttributes => 6,
             Self::Attach => 7,
+            Self::CreateDevpts => 8,
         }
     }
 
@@ -209,6 +218,7 @@ impl MountMaskStep {
             5 => Self::CloneTree,
             6 => Self::SetAttributes,
             7 => Self::Attach,
+            8 => Self::CreateDevpts,
             _ => return None,
         })
     }
@@ -224,6 +234,7 @@ impl MountMaskStep {
             Self::CloneTree => "cloning the mount to bind",
             Self::SetAttributes => "setting mount attributes",
             Self::Attach => "attaching the mount",
+            Self::CreateDevpts => "creating the private devpts instance",
         }
     }
 }
@@ -300,9 +311,18 @@ enum OperationKind {
     ReadOnly,
     /// Bind a directory onto itself so it cannot be renamed or removed.
     Pin,
+    /// A new `devpts` instance over `/dev/pts`.
+    PrivatePts,
+    /// The `ptmx` of the new instance over `/dev/ptmx`. Follows `PrivatePts`.
+    PrivatePtmx,
 }
 
 impl OperationKind {
+    /// Whether the operation is part of the private terminals.
+    fn is_private_pts(&self) -> bool {
+        matches!(self, Self::PrivatePts | Self::PrivatePtmx)
+    }
+
     /// Whether the operation hides the host contents at its path.
     fn hides(&self) -> bool {
         matches!(self, Self::MaskDirectory { .. } | Self::MaskFile)
@@ -584,6 +604,56 @@ impl PreparedMountMask {
         })
     }
 
+    /// Give the child terminals of its own: a new `devpts` instance over
+    /// `/dev/pts` and its `ptmx` over `/dev/ptmx`, after every other operation.
+    ///
+    /// The host's terminals, of every session of the user, are then not
+    /// reachable by path. Descriptors the child inherits keep working.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `/dev/pts` or `/dev/ptmx` is not where the kernel
+    /// documents it, or if a mask hides it. Never skipped: the host's
+    /// terminals would stay reachable.
+    pub fn with_private_pts(mut self) -> Result<Self> {
+        let pts = Path::new(DEV_PTS);
+        let ptmx = Path::new(DEV_PTMX);
+        if self.masked_paths().any(|mask| pts.starts_with(mask)) {
+            return Err(NonoError::SandboxInit(format!(
+                "cannot create private terminals: a mask hides {DEV_PTS}"
+            )));
+        }
+        let identity = inspect_required(pts)?;
+        if !identity.is_dir {
+            return Err(NonoError::SandboxInit(format!(
+                "cannot create private terminals: {DEV_PTS} is not a directory"
+            )));
+        }
+        let mut planned = vec![(pts, identity, OperationKind::PrivatePts)];
+        // Containers often have a symlink into /dev/pts, which then leads to
+        // the new instance by itself.
+        let leads_into_pts = std::fs::read_link(ptmx)
+            .is_ok_and(|to| to == Path::new("pts/ptmx") || to == pts.join("ptmx"));
+        if !leads_into_pts {
+            planned.push((ptmx, inspect_required(ptmx)?, OperationKind::PrivatePtmx));
+        }
+        for (path, identity, kind) in planned {
+            self.operations.push(Operation {
+                path: path.to_path_buf(),
+                target: c_path(path)?,
+                identity,
+                kind,
+            });
+        }
+        Ok(self)
+    }
+
+    /// Whether the plan gives the child terminals of its own.
+    #[must_use]
+    pub fn has_private_pts(&self) -> bool {
+        self.operations.iter().any(|op| op.kind.is_private_pts())
+    }
+
     /// Whether the plan applies nothing.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -621,7 +691,10 @@ impl PreparedMountMask {
         self.operations
             .iter()
             .filter(|op| !matches!(op.kind, OperationKind::Rebind { .. }))
-            .map(|op| (op.path.as_path(), op.kind.hides()))
+            .map(|op| {
+                let is_mask = op.kind.hides() || op.kind.is_private_pts();
+                (op.path.as_path(), is_mask)
+            })
     }
 
     /// Paths the plan re-binds through a mask, in application order.
@@ -665,6 +738,9 @@ impl PreparedMountMask {
                 OperationKind::Rebind { .. } => "re-binding granted path",
                 OperationKind::ReadOnly => "making read-only",
                 OperationKind::Pin => "pinning the directory",
+                OperationKind::PrivatePts | OperationKind::PrivatePtmx => {
+                    "mounting private terminals over"
+                }
             })
     }
 
@@ -746,6 +822,8 @@ impl PreparedMountMask {
                 },
                 OperationKind::ReadOnly => bind_onto_itself(op, MOUNT_ATTR_RDONLY),
                 OperationKind::Pin => bind_onto_itself(op, 0),
+                OperationKind::PrivatePts => private_pts(op),
+                OperationKind::PrivatePtmx => private_ptmx(op),
             };
             if let Err((step, errno)) = step {
                 result = Err(RawMountMaskError::new(step, index as u16, errno));
@@ -880,6 +958,10 @@ fn close(fd: RawFd) {
 }
 
 fn openat2(dirfd: RawFd, path: &CString, flags: libc::c_int) -> StepResult<RawFd> {
+    openat2_raw(dirfd, path.as_c_str(), flags)
+}
+
+fn openat2_raw(dirfd: RawFd, path: &std::ffi::CStr, flags: libc::c_int) -> StepResult<RawFd> {
     let how = RawOpenHow {
         flags: (flags | libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW) as u64,
         mode: 0,
@@ -971,9 +1053,69 @@ fn open_null() -> StepResult<RawFd> {
     }
 }
 
+/// Mount a new `devpts` instance over `op`. Every `devpts` mount is an
+/// instance of its own; `ptmxmode` makes its `ptmx` usable, which is mode 0000
+/// by default.
+fn private_pts(op: &Operation) -> StepResult<()> {
+    let create = |errno| (MountMaskStep::CreateDevpts, errno);
+    let target = open_verified(&op.target, op.identity)?;
+    let result = fsopen(c"devpts").map_err(create).and_then(|fs| {
+        let mount = fsconfig_literal(fs, c"ptmxmode", c"0666")
+            .and_then(|()| fsconfig_literal(fs, c"mode", c"0600"))
+            .and_then(|()| fsconfig_create(fs))
+            .and_then(|()| fsmount(fs, MOUNT_ATTR_NOSUID | MOUNT_ATTR_NOEXEC))
+            .map_err(create);
+        close(fs);
+        let mount = mount?;
+        let attached = set_attributes(mount, 0, false).and_then(|()| attach(mount, target));
+        close(mount);
+        attached
+    });
+    close(target);
+    result
+}
+
+/// Bind the `ptmx` of the instance that [`private_pts`] mounted over `op`.
+fn private_ptmx(op: &Operation) -> StepResult<()> {
+    let target = open_verified(&op.target, op.identity)?;
+    let result = open_private_ptmx().and_then(|source| {
+        let tree = clone_tree(source, false);
+        close(source);
+        let tree = tree?;
+        let attached = set_attributes(tree, 0, false).and_then(|()| attach(tree, target));
+        close(tree);
+        attached
+    });
+    close(target);
+    result
+}
+
+/// Open `/dev/pts/ptmx` and prove it is a terminal multiplexer.
+fn open_private_ptmx() -> StepResult<RawFd> {
+    let fd = openat2_raw(libc::AT_FDCWD, c"/dev/pts/ptmx", 0)?;
+    let is_ptmx = fstat(fd).map(|stat| {
+        stat.st_mode & libc::S_IFMT == libc::S_IFCHR && stat.st_rdev == libc::makedev(5, 2)
+    });
+    match is_ptmx {
+        Ok(true) => Ok(fd),
+        Ok(false) => {
+            close(fd);
+            Err((MountMaskStep::Verify, libc::ENODEV))
+        }
+        Err(error) => {
+            close(fd);
+            Err(error)
+        }
+    }
+}
+
 fn fsopen_tmpfs() -> std::result::Result<RawFd, i32> {
-    // SAFETY: static NUL-terminated filesystem name; scalar flags.
-    let fd = unsafe { libc::syscall(libc::SYS_fsopen, c"tmpfs".as_ptr(), FSOPEN_CLOEXEC) };
+    fsopen(c"tmpfs")
+}
+
+fn fsopen(filesystem: &std::ffi::CStr) -> std::result::Result<RawFd, i32> {
+    // SAFETY: NUL-terminated filesystem name; scalar flags.
+    let fd = unsafe { libc::syscall(libc::SYS_fsopen, filesystem.as_ptr(), FSOPEN_CLOEXEC) };
     if fd < 0 {
         Err(raw_errno())
     } else {
@@ -1071,9 +1213,14 @@ fn fsconfig_string(
     key: &std::ffi::CStr,
     value: Option<&CString>,
 ) -> std::result::Result<(), i32> {
-    let Some(value) = value else {
-        return Ok(());
-    };
+    value.map_or(Ok(()), |value| fsconfig_literal(fs, key, value))
+}
+
+fn fsconfig_literal(
+    fs: RawFd,
+    key: &std::ffi::CStr,
+    value: &std::ffi::CStr,
+) -> std::result::Result<(), i32> {
     // SAFETY: NUL-terminated key and value that outlive the call; scalar fd.
     let rc = unsafe {
         libc::syscall(

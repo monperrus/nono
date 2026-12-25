@@ -2622,6 +2622,11 @@ pub struct LinuxIsolateConfig {
     /// not the masks of `mounts`. Paths support variable expansion.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_only: Vec<String>,
+    /// Private terminals: a new, empty `/dev/pts` with its own `/dev/ptmx`, so
+    /// that grants of the two reach only terminals the session creates.
+    /// Implies a mount namespace, but not the masks of `mounts`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pts: bool,
 }
 
 impl LinuxIsolateConfig {
@@ -2635,13 +2640,14 @@ impl LinuxIsolateConfig {
             && !self.mounts
             && self.extra_masks.is_empty()
             && self.read_only.is_empty()
+            && !self.pts
     }
 
     /// Whether the session needs its own mount namespace.
     #[cfg(target_os = "linux")]
     #[must_use]
     pub fn needs_mount_namespace(&self) -> bool {
-        self.mounts || !self.read_only.is_empty()
+        self.mounts || !self.read_only.is_empty() || self.pts
     }
 
     /// OR-merge: the result requests every namespace either side requests,
@@ -2656,6 +2662,7 @@ impl LinuxIsolateConfig {
             mounts: self.mounts || other.mounts,
             extra_masks: dedup_append(&self.extra_masks, &other.extra_masks),
             read_only: dedup_append(&self.read_only, &other.read_only),
+            pts: self.pts || other.pts,
         }
     }
 
@@ -2670,6 +2677,7 @@ impl LinuxIsolateConfig {
             (self.uts, "uts"),
             (self.mounts, "mounts"),
             (!self.read_only.is_empty(), "read_only"),
+            (self.pts, "pts"),
         ]
         .into_iter()
         .filter_map(|(on, label)| on.then_some(label))
@@ -8421,6 +8429,12 @@ mod tests {
         let both = read_only(&["~/.a", "~/.b"]).merge(read_only(&["~/.b", "~/.c"]));
         assert_eq!(both, read_only(&["~/.a", "~/.b", "~/.c"]));
         assert!(!both.is_empty(), "read_only alone requests isolation");
+        let pts = LinuxIsolateConfig {
+            pts: true,
+            ..Default::default()
+        };
+        assert!(!pts.is_empty(), "pts alone requests isolation");
+        assert!(pts.merge(both).pts, "no layer can drop pts");
         assert_eq!(
             merged.linux.isolate.extra_masks,
             vec!["/opt/a.sock", "/opt/b.sock", "/opt/c.sock"],
