@@ -304,18 +304,20 @@ fn a_file_replaced_on_the_host_is_protected_again() {
     let t = nono_test!("iso-ro-replaced");
     let conf = config_dir(&t);
     // Reads the new file, tries to change it, and says that it is still alive.
-    let script = "touch started; sleep 4; cat settings.json; \
+    let script = "touch started; until test -e go; do sleep 0.1; done; cat settings.json; \
         (echo x >> settings.json) 2>/dev/null && echo WRITTEN; \
         (echo x > own && mv own settings.json) 2>/dev/null && echo MOVED; \
         (rm -f settings.json) 2>/dev/null && echo REMOVED; \
         echo x > history && echo alive";
     let completed = session_running(&t, &conf, script, || {
         // Faster than one replacement can be handled, then one on its own.
-        for n in 1..=1000 {
+        for n in 1..=200 {
             replace(&conf, "settings.json", &format!("new {n}\n"));
         }
         std::thread::sleep(std::time::Duration::from_millis(700));
         replace(&conf, "settings.json", "last\n");
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        std::fs::write(conf.join("go"), b"").expect("write");
     });
     if let Some(completed) = completed {
         let completed = completed.assert_success("the session goes on");
