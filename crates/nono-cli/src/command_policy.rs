@@ -244,6 +244,10 @@ impl CommandPolicyValidationReport {
 pub struct CommandPoliciesConfig {
     #[serde(default)]
     pub executable_dirs: Vec<String>,
+    /// Directories the session may execute from as a whole, so that a program
+    /// replaced or added there while the session runs still starts (Linux).
+    #[serde(default)]
+    pub executable_trees: Vec<String>,
     #[serde(default)]
     pub allow_writable_executables: bool,
     #[serde(default)]
@@ -289,6 +293,7 @@ impl CommandPoliciesConfig {
 
     pub(crate) fn has_non_command_fields(&self) -> bool {
         !self.executable_dirs.is_empty()
+            || !self.executable_trees.is_empty()
             || self.allow_writable_executables
             || self.entrypoint.is_some()
             || !self.approval_backends.is_empty()
@@ -318,6 +323,7 @@ impl CommandPoliciesConfig {
 
         Self {
             executable_dirs: dedup_append(&self.executable_dirs, &child.executable_dirs),
+            executable_trees: dedup_append(&self.executable_trees, &child.executable_trees),
             allow_writable_executables: self.allow_writable_executables
                 || child.allow_writable_executables,
             entrypoint: self.entrypoint.clone().or_else(|| child.entrypoint.clone()),
@@ -1244,6 +1250,12 @@ pub(crate) fn validate_command_policies(
         &config.session_export_env,
         &mut report,
     );
+    if cfg!(target_os = "macos") && !config.executable_trees.is_empty() {
+        report.warning(
+            "executable_trees_linux_only",
+            "command_policies.executable_trees has no effect on macOS; programs there are allowed one by one",
+        );
+    }
     if config.allow_writable_executables {
         report.warning(
             "writable_executables_trust_downgrade",

@@ -170,6 +170,17 @@ struct ResolvedToolSandboxPlan {
     /// Writable dirs (cwd, etc.) get a subtree exec grant instead of the
     /// per-file allow-list, since files can appear there after setup.
     outer_exec_writable_dirs: Vec<PathBuf>,
+    executable_trees: ExecutableTrees,
+}
+
+/// `command_policies.executable_trees`, checked when the session starts.
+#[derive(Debug, Default)]
+struct ExecutableTrees {
+    /// Canonical directories; each gets a subtree exec grant.
+    roots: Vec<PathBuf>,
+    /// Executable files found in them, whose interpreters and libraries may be
+    /// elsewhere and need grants of their own.
+    programs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -247,6 +258,11 @@ impl ResolvedToolSandboxPlan {
             resolve_allowed_direct_bypasses(config, &resolved, &deny_only, &governance_denies)?;
         let allowed_direct_bypass_ids = resolve_file_ids(&allowed_direct_bypasses)?;
         let outer_exec_writable_dirs = collect_outer_exec_writable_dirs(outer_caps, &search_dirs);
+        let mut controlled_ids =
+            controlled_exec_ids(&resolved, &deny_only, &allowed_direct_bypass_ids);
+        controlled_ids.extend(governance_denies.keys().copied());
+        let executable_trees =
+            resolve_executable_trees(&config.executable_trees, &controlled_ids, outer_caps)?;
         Ok(Self {
             config: config.clone(),
             resolved,
@@ -256,7 +272,15 @@ impl ResolvedToolSandboxPlan {
             allowed_direct_bypasses,
             allowed_direct_bypass_ids,
             outer_exec_writable_dirs,
+            executable_trees,
         })
+    }
+
+    /// Directories whose whole content the session may execute.
+    fn outer_exec_subtrees(&self) -> Vec<PathBuf> {
+        let mut dirs = self.outer_exec_writable_dirs.clone();
+        dirs.extend(self.executable_trees.roots.iter().cloned());
+        dirs
     }
 }
 
@@ -529,7 +553,7 @@ impl PreparedToolSandboxRuntime {
     pub(crate) fn prepare_outer_exec_gate(&self) -> Result<OwnedFd> {
         let ruleset = prepare_outer_exec_gate(
             &self.inner.allowed_outer_exec_files,
-            &self.inner.plan.outer_exec_writable_dirs,
+            &self.inner.plan.outer_exec_subtrees(),
             self.inner.landlock_abi,
         )?;
         Option::<OwnedFd>::from(ruleset).ok_or_else(|| {
@@ -540,7 +564,7 @@ impl PreparedToolSandboxRuntime {
     pub(crate) fn apply_outer_exec_gate(&self) -> Result<()> {
         apply_outer_exec_gate(
             &self.inner.allowed_outer_exec_files,
-            &self.inner.plan.outer_exec_writable_dirs,
+            &self.inner.plan.outer_exec_subtrees(),
             self.inner.landlock_abi,
         )
     }
@@ -2581,6 +2605,100 @@ fn command_search_dirs(
     Ok(dirs.into_iter().collect())
 }
 
+/// Check each `executable_trees` entry and collect the programs in it.
+///
+/// Landlock cannot take a file out of an allowed directory, so a tree that
+/// holds a policy-controlled binary, or that the session or another account
+/// can write, is an error rather than a skipped file.
+fn resolve_executable_trees(
+    entries: &[String],
+    controlled_ids: &HashSet<FileId>,
+    outer_caps: &CapabilitySet,
+) -> Result<ExecutableTrees> {
+    let mut roots = BTreeSet::new();
+    let mut programs = Vec::new();
+    for entry in entries {
+        let path = crate::policy::expand_path(entry)?;
+        if !path.is_absolute() {
+            return Err(NonoError::ConfigParse(format!(
+                "command_policies.executable_trees entry '{entry}' must be an absolute path"
+            )));
+        }
+        let root = path
+            .canonicalize()
+            .map_err(|source| NonoError::PathCanonicalization { path, source })?;
+        if !root.is_dir() {
+            return Err(NonoError::ExpectedDirectory(root));
+        }
+        if !roots.insert(root.clone()) {
+            continue;
+        }
+        if outer_caps_grant_write(outer_caps, &root)
+            || outer_caps_grant_write_below(outer_caps, &root)
+        {
+            return Err(NonoError::SandboxInit(format!(
+                "command_policies.executable_trees entry is writable by the session sandbox's capability set: {}",
+                root.display()
+            )));
+        }
+        check_executable_tree(root, controlled_ids, &mut programs)?;
+    }
+    Ok(ExecutableTrees {
+        roots: roots.into_iter().collect(),
+        programs,
+    })
+}
+
+fn check_executable_tree(
+    root: PathBuf,
+    controlled_ids: &HashSet<FileId>,
+    programs: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let mut pending = vec![root];
+    while let Some(path) = pending.pop() {
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            // An update may be running: what is gone needs no check.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(source) => return Err(NonoError::ConfigRead { path, source }),
+        };
+        // Landlock looks at where a symlink leads, which this grant covers only
+        // if it is in the tree, where the walk meets it.
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        reject_group_or_world_writable_path(&path, &metadata, "executable_trees path")?;
+        if metadata.is_dir() {
+            let entries = match fs::read_dir(&path) {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(source) => return Err(NonoError::ConfigRead { path, source }),
+            };
+            for entry in entries {
+                let entry = entry.map_err(|source| NonoError::ConfigRead {
+                    path: path.clone(),
+                    source,
+                })?;
+                pending.push(entry.path());
+            }
+            continue;
+        }
+        if !metadata.is_file() {
+            continue;
+        }
+        if controlled_ids.contains(&file_id(&metadata)) {
+            return Err(NonoError::SandboxInit(format!(
+                "command_policies.executable_trees holds a policy-controlled binary, which the session could then execute without its policy: {}",
+                path.display()
+            )));
+        }
+        if metadata.permissions().mode() & 0o111 != 0 {
+            programs.push(path);
+        }
+    }
+    Ok(())
+}
+
 fn implicit_executable_dir_is_trusted(dir: &Path, outer_caps: &CapabilitySet) -> bool {
     let Ok(metadata) = fs::metadata(dir) else {
         return false;
@@ -2780,6 +2898,13 @@ fn outer_caps_grant_write(caps: &CapabilitySet, path: &Path) -> bool {
                 path.starts_with(&cap.resolved)
             }
     })
+}
+
+/// True if the capability set grants write to something inside `dir`.
+fn outer_caps_grant_write_below(caps: &CapabilitySet, dir: &Path) -> bool {
+    caps.fs_capabilities()
+        .iter()
+        .any(|cap| cap.access.contains(AccessMode::Write) && cap.resolved.starts_with(dir))
 }
 
 fn outer_caps_grant_file_write(caps: &CapabilitySet, path: &Path) -> bool {
@@ -3033,7 +3158,11 @@ fn build_outer_exec_files<'a>(
     outer_caps: &CapabilitySet,
     initial_program: Option<&Path>,
 ) -> Result<Vec<PathBuf>> {
-    let controlled_ids = controlled_exec_ids(plan);
+    let controlled_ids = controlled_exec_ids(
+        &plan.resolved,
+        &plan.deny_only,
+        &plan.allowed_direct_bypass_ids,
+    );
     let mut seen = HashSet::new();
     let mut script_seen = HashSet::new();
     let mut paths = Vec::new();
@@ -3121,21 +3250,37 @@ fn build_outer_exec_files<'a>(
         }
     }
 
+    for path in &plan.executable_trees.programs {
+        if let Err(err) =
+            add_outer_exec_file_with_deps(path, outer_caps, &mut seen, &mut script_seen, &mut paths)
+        {
+            debug!(
+                "session sandbox execute gate skipped what {} needs: {}",
+                path.display(),
+                err
+            );
+        }
+    }
+
     Ok(paths)
 }
 
-fn controlled_exec_ids(plan: &ResolvedToolSandboxPlan) -> HashSet<FileId> {
+fn controlled_exec_ids(
+    resolved: &ResolvedCommandBinaries,
+    deny_only: &BTreeMap<String, ResolvedDenyOnlyCommand>,
+    allowed_direct_bypass_ids: &HashSet<FileId>,
+) -> HashSet<FileId> {
     let mut ids = HashSet::new();
-    for binary in plan.resolved.commands.values() {
+    for binary in resolved.commands.values() {
         let id = FileId {
             dev: binary.dev,
             ino: binary.ino,
         };
-        if !plan.allowed_direct_bypass_ids.contains(&id) {
+        if !allowed_direct_bypass_ids.contains(&id) {
             ids.insert(id);
         }
     }
-    ids.extend(plan.deny_only.values().map(|entry| entry.id));
+    ids.extend(deny_only.values().map(|entry| entry.id));
     ids
 }
 
@@ -3296,7 +3441,7 @@ fn add_outer_exec_elf_closure(
     Ok(())
 }
 
-/// Stack a Landlock layer that restricts execute to `paths` and `writable_dirs`.
+/// Stack a Landlock layer that restricts execute to `paths` and `subtrees`.
 ///
 /// Also grants bare `Refer` on `/`. Landlock requires Refer in every stacked
 /// layer for rename/link, so omitting it here silently breaks same-FS
@@ -3304,10 +3449,10 @@ fn add_outer_exec_elf_closure(
 /// Bare `Refer` alone cannot widen access. Mirrors `restrict_execute`.
 fn apply_outer_exec_gate(
     paths: &[PathBuf],
-    writable_dirs: &[PathBuf],
+    subtrees: &[PathBuf],
     abi: nono::DetectedAbi,
 ) -> Result<()> {
-    let status = prepare_outer_exec_gate(paths, writable_dirs, abi)?
+    let status = prepare_outer_exec_gate(paths, subtrees, abi)?
         .restrict_self()
         .map_err(|err| NonoError::SandboxInit(format!("command-mediation restrict_self: {err}")))?;
     ensure_outer_exec_gate_fully_enforced(status.ruleset)
@@ -3315,7 +3460,7 @@ fn apply_outer_exec_gate(
 
 fn prepare_outer_exec_gate(
     paths: &[PathBuf],
-    writable_dirs: &[PathBuf],
+    subtrees: &[PathBuf],
     abi: nono::DetectedAbi,
 ) -> Result<landlock::RulesetCreated> {
     if !abi.has_execute() {
@@ -3365,7 +3510,7 @@ fn prepare_outer_exec_gate(
     }
 
     // Subtree grant: files written into these dirs after setup must still run.
-    for dir in writable_dirs {
+    for dir in subtrees {
         let fd = PathFd::new(dir).map_err(|err| {
             NonoError::SandboxInit(format!(
                 "session sandbox execute gate cannot open {}: {err}",
@@ -6603,6 +6748,7 @@ mod tests {
                 allowed_direct_bypasses: Vec::new(),
                 allowed_direct_bypass_ids: HashSet::new(),
                 outer_exec_writable_dirs: Vec::new(),
+                executable_trees: ExecutableTrees::default(),
             },
             shims_by_command: BTreeMap::from([("git".to_string(), shim.clone())]),
             credential_handles: BTreeMap::new(),
@@ -6702,6 +6848,121 @@ mod tests {
              (exit code {code}; 1=rename EXDEV/denied, 2=apply_landlock failed, \
              3=apply_outer_exec_gate failed)"
         );
+    }
+
+    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    fn write_program(path: &Path, text: &str) -> TestResult {
+        fs::write(path, text)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        Ok(())
+    }
+
+    fn tree_of(dir: &Path) -> Vec<String> {
+        vec![dir.to_string_lossy().into_owned()]
+    }
+
+    fn private_dir(path: &Path) -> TestResult {
+        fs::create_dir(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        Ok(())
+    }
+
+    #[test]
+    fn executable_trees_collect_programs_at_any_depth() -> TestResult {
+        let base = test_tempdir()?;
+        let root = base.path().canonicalize()?.join("tree");
+        private_dir(&root)?;
+        private_dir(&root.join("sub"))?;
+        write_program(&root.join("sub/tool"), "#!/bin/sh\n")?;
+        fs::write(root.join("data"), "x")?;
+        fs::set_permissions(root.join("data"), fs::Permissions::from_mode(0o644))?;
+        std::os::unix::fs::symlink("/bin/sh", root.join("link"))?;
+
+        let trees =
+            resolve_executable_trees(&tree_of(&root), &HashSet::new(), &CapabilitySet::new())?;
+        assert_eq!(trees.roots, vec![root.clone()]);
+        assert_eq!(trees.programs, vec![root.join("sub/tool")]);
+        Ok(())
+    }
+
+    #[test]
+    fn executable_trees_refuse_relative_missing_and_file_entries() -> TestResult {
+        let base = test_tempdir()?;
+        let file = base.path().join("file");
+        fs::write(&file, "x")?;
+        for entry in [
+            "relative/dir".to_string(),
+            base.path().join("missing").to_string_lossy().into_owned(),
+            file.to_string_lossy().into_owned(),
+        ] {
+            let result = resolve_executable_trees(
+                std::slice::from_ref(&entry),
+                &HashSet::new(),
+                &CapabilitySet::new(),
+            );
+            assert!(result.is_err(), "{entry} was accepted");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn executable_trees_refuse_what_others_or_the_session_can_write() -> TestResult {
+        let base = test_tempdir()?;
+        let root = base.path().canonicalize()?.join("tree");
+        private_dir(&root)?;
+        private_dir(&root.join("sub"))?;
+        let tool = root.join("sub/tool");
+        write_program(&tool, "#!/bin/sh\n")?;
+        let none = CapabilitySet::new();
+        let refused = |caps: &CapabilitySet| {
+            resolve_executable_trees(&tree_of(&root), &HashSet::new(), caps)
+                .is_err_and(|err| err.to_string().contains("writable"))
+        };
+        assert!(!refused(&none));
+
+        for path in [&root, &root.join("sub"), &tool] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o775))?;
+            assert!(refused(&none), "{} is writable by group", path.display());
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        }
+
+        // the parent, the tree, a directory in it, a file in it
+        for cap in [
+            FsCapability::new_dir(base.path(), AccessMode::ReadWrite)?,
+            FsCapability::new_dir(&root, AccessMode::Write)?,
+            FsCapability::new_dir(root.join("sub"), AccessMode::ReadWrite)?,
+            FsCapability::new_file(&tool, AccessMode::ReadWrite)?,
+        ] {
+            let mut caps = CapabilitySet::new();
+            caps.add_fs(cap);
+            assert!(refused(&caps));
+        }
+        let mut caps = CapabilitySet::new();
+        caps.add_fs(FsCapability::new_dir(base.path(), AccessMode::Read)?);
+        assert!(!refused(&caps));
+        Ok(())
+    }
+
+    #[test]
+    fn executable_trees_refuse_a_controlled_binary_and_its_hard_link() -> TestResult {
+        let base = test_tempdir()?;
+        let base = base.path().canonicalize()?;
+        let controlled = base.join("git");
+        write_program(&controlled, "#!/bin/sh\n")?;
+        let ids = HashSet::from([file_id(&fs::metadata(&controlled)?)]);
+        let root = base.join("tree");
+        private_dir(&root)?;
+        private_dir(&root.join("sub"))?;
+
+        // A symlink to it gives nothing: Landlock checks the target.
+        std::os::unix::fs::symlink(&controlled, root.join("link"))?;
+        resolve_executable_trees(&tree_of(&root), &ids, &CapabilitySet::new())?;
+
+        fs::hard_link(&controlled, root.join("sub/other-name"))?;
+        let result = resolve_executable_trees(&tree_of(&root), &ids, &CapabilitySet::new());
+        assert!(result.is_err_and(|err| err.to_string().contains("policy-controlled")));
+        Ok(())
     }
 
     #[test]

@@ -610,6 +610,7 @@ fn test_schema_command_policies_match_tool_sandbox_guide_shape() {
             "deny_direct_exec_bypass",
             "entrypoint",
             "executable_dirs",
+            "executable_trees",
             "session_export_env",
         ],
     );

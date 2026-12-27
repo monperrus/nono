@@ -27,6 +27,27 @@ When command mediation is active, the session sandbox's execute grant is built f
 
 The command-mediation security boundary is at policy-controlled *commands*, not at execute-vs-no-execute for the session sandbox: once a command becomes a command-policy entry, everything it invokes is governed by `can_use`/`from` edges regardless of `PATH` membership.
 
+### Programs updated during a session
+
+On Linux, the scan of `PATH` and `executable_dirs` allows files, not names. A program that is replaced while the session runs, by a package manager or a deploy script, is a new file: executing it fails with "Permission denied" (exit code 126 from a shell) until the session is restarted. So does a program added later.
+
+List a directory in `executable_trees` to allow it as a whole, at any depth, for as long as the session runs:
+
+```json
+{
+  "command_policies": {
+    "executable_trees": ["~/.local/lib/mytools"]
+  }
+}
+```
+
+nono refuses to start the session when a tree, or anything in it, is writable by group or others or by the session, or when the tree holds a policy-controlled binary. These checks run at the start only. Whoever can write to the directory outside the sandbox can therefore add programs to a running session, a copy of a policy-controlled binary included.
+
+- A symlink in a tree does not allow its target when that is outside the tree.
+- A script whose new version needs another interpreter needs that interpreter to be allowed already.
+- If the directory itself is replaced, the new one is not allowed.
+- A tree is not searched for command names, and grants no read access: list it in `filesystem.read` too.
+
 ## Available Fields
 
 Command-policy configuration lives under `command_policies`. A minimal shape looks like this:
@@ -50,6 +71,7 @@ The top-level `command_policies` object accepts these fields:
 | `commands` | object | Policy-controlled commands. A non-empty object activates command mediation. |
 | `credentials` | object | Named credentials that selected command sandbox policies may request. |
 | `executable_dirs` | string array | Extra directories used while resolving command names before shim `PATH` is prepended. |
+| `executable_trees` | string array | Linux only. Directories the session may execute from as a whole. See [Programs updated during a session](#programs-updated-during-a-session). |
 | `allow_writable_executables` | boolean | Profile-wide trust downgrade for command targets writable by the session sandbox capability set. |
 | `deny_direct_exec_bypass` | absolute path array | Canonical executable paths that must not bypass shim control. |
 | `approval_backends` | object | Named backends for `approve` decisions. |

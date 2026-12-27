@@ -1727,6 +1727,11 @@
           "items": { "type": "string" },
           "description": "Additional directories searched during command target resolution before shim PATH is prepended."
         },
+        "executable_trees": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Linux only. Directories the session may execute from as a whole, at any depth, including programs replaced or added while it runs. nono refuses to start when a tree is writable by group or others or by the session, or holds a policy-controlled binary. Not used to resolve command names. Supports ~ and variable expansion."
+        },
         "allow_writable_executables": {
           "type": "boolean",
           "description": "Explicit profile-wide trust downgrade that disables command-mediation checks for policy-controlled, deny-only, and session executable allow-list paths writable through the session sandbox's capability set."
