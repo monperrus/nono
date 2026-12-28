@@ -1998,6 +1998,12 @@ pub struct NetworkConfig {
     /// connection pooling. Equivalent to the `--allow-http2` CLI flag.
     #[serde(default)]
     pub allow_http2: bool,
+    /// Refuse loopback and unspecified destinations at the proxy, by address
+    /// after name resolution, whatever the allowlist says. The child's own
+    /// connections to localhost are refused by the sandbox, but the proxy runs
+    /// outside it and would make them on the child's behalf.
+    #[serde(default)]
+    pub deny_loopback: bool,
     /// Network proxy profile name (from network-policy.json).
     /// When set, outbound traffic is filtered through the proxy.
     ///
@@ -4623,6 +4629,7 @@ fn merge_profiles(base: Profile, child: Profile) -> Profile {
         network: NetworkConfig {
             block: base.network.block || child.network.block,
             allow_http2: base.network.allow_http2 || child.network.allow_http2,
+            deny_loopback: base.network.deny_loopback || child.network.deny_loopback,
             network_profile: child
                 .network
                 .network_profile
@@ -8154,6 +8161,7 @@ mod tests {
             network: NetworkConfig {
                 block: false,
                 allow_http2: false,
+                deny_loopback: false,
                 network_profile: InheritableValue::Set("base-net".to_string()),
                 allow_domain: vec![AllowDomainEntry::Plain("base.example.com".to_string())],
                 deny_domain: vec![],
@@ -8249,6 +8257,7 @@ mod tests {
             network: NetworkConfig {
                 block: false,
                 allow_http2: false,
+                deny_loopback: false,
                 network_profile: InheritableValue::Inherit,
                 allow_domain: vec![AllowDomainEntry::Plain("child.example.com".to_string())],
                 deny_domain: vec![],

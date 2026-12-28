@@ -635,6 +635,8 @@ pub(crate) struct PreparedSandbox {
     /// True when the profile or CLI requested HTTP/2 to upstream servers
     /// (`network.allow_http2` or `--allow-http2`).
     pub(crate) allow_http2_requested: bool,
+    /// True when the profile's `network.deny_loopback` is set.
+    pub(crate) deny_loopback: bool,
 }
 
 fn resolved_workdir(args: &SandboxArgs) -> PathBuf {
@@ -1654,6 +1656,7 @@ pub(crate) fn prepare_sandbox(args: &SandboxArgs, silent: bool) -> Result<Prepar
                 set_vars: None,
                 profile_network_block: false,
                 allow_http2_requested: args.allow_http2,
+                deny_loopback: false,
             },
             &[],
             args,
@@ -2005,6 +2008,9 @@ pub(crate) fn prepare_sandbox(args: &SandboxArgs, silent: bool) -> Result<Prepar
         .map(|p| p.network.allow_http2)
         .unwrap_or(false);
     let allow_http2_requested = args.allow_http2 || profile_allow_http2;
+    let deny_loopback = loaded_profile
+        .as_ref()
+        .is_some_and(|p| p.network.deny_loopback);
 
     let profile_secrets = loaded_profile
         .as_ref()
@@ -2091,6 +2097,7 @@ pub(crate) fn prepare_sandbox(args: &SandboxArgs, silent: bool) -> Result<Prepar
             set_vars: profile_set_vars,
             profile_network_block,
             allow_http2_requested,
+            deny_loopback,
         },
         &blocked_grants,
         args,
@@ -3172,6 +3179,7 @@ mod tests {
             set_vars: None,
             profile_network_block: false,
             allow_http2_requested: false,
+            deny_loopback: false,
         }
     }
 

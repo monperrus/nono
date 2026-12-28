@@ -957,6 +957,10 @@
           "type": "boolean",
           "description": "Allow HTTP/2 to upstream servers via ALPN negotiation. Defaults to false (HTTP/1.1 with keep-alive). Equivalent to the --allow-http2 CLI flag."
         },
+        "deny_loopback": {
+          "type": "boolean",
+          "description": "Refuse loopback and unspecified destinations at the proxy, checked on the resolved addresses, whatever allow_domain says. Defaults to false."
+        },
         "network_profile": {
           "oneOf": [
             { "type": "string" },

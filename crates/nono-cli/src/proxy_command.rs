@@ -116,7 +116,7 @@ fn start_proxy_for(args: &ProxyArgs, remote_client: bool) -> Result<StartedProxy
     // buffer stays off unless a caller records them. Without a consumer the
     // 4096-event buffer fills up and logs "audit buffer full" on every request.
     proxy_config.enable_network_audit = remote_client;
-    proxy_config.deny_loopback_destinations = remote_client;
+    proxy_config.deny_loopback_destinations |= remote_client;
 
     // An explicit `--pass` pins the proxy credential to a caller-chosen value
     // instead of a random per-session token. Reject a blank password so it
@@ -563,6 +563,7 @@ fn build_launch_options(args: &ProxyArgs) -> Result<ProxyLaunchOptions> {
         credential_routes,
         session_id: crate::session::generate_session_id(),
         enable_h2,
+        deny_loopback: network.is_some_and(|n| n.deny_loopback),
         // A non-empty map makes the filter strict: an empty allowlist then
         // prompts for every host instead of allowing all of them.
         network_approval_backends,
@@ -831,6 +832,32 @@ mod tests {
         let args = parse_args(&["--profile", profile_path.to_str().expect("valid utf8")]);
         let opts = build_launch_options(&args).expect("profile with allow_http2 is valid");
         assert!(opts.enable_h2);
+    }
+
+    #[test]
+    fn profile_deny_loopback_is_kept_and_inherited() {
+        let _lock = ENV_LOCK.lock().expect("env lock");
+        let _env = cleared_env();
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let base = dir.path().join("base.json");
+        std::fs::write(
+            &base,
+            r#"{ "meta": { "name": "base" }, "network": { "deny_loopback": true } }"#,
+        )
+        .expect("write base");
+        let child = dir.path().join("child.json");
+        std::fs::write(
+            &child,
+            r#"{ "extends": "base", "meta": { "name": "child" } }"#,
+        )
+        .expect("write child");
+        for path in [&base, &child] {
+            let args = parse_args(&["--profile", path.to_str().expect("valid utf8")]);
+            let opts = build_launch_options(&args).expect("profile is valid");
+            assert!(opts.deny_loopback, "{}", path.display());
+        }
+        let opts = build_launch_options(&parse_args(&[])).expect("empty args are valid");
+        assert!(!opts.deny_loopback);
     }
 
     #[test]
