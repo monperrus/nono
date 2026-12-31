@@ -1168,6 +1168,7 @@ fn test_schema_linux_isolate_config_matches_rust_model() {
             "extra_masks",
             "read_only",
             "pts",
+            "shm",
         ],
     );
 }
@@ -1176,7 +1177,7 @@ fn test_schema_linux_isolate_config_matches_rust_model() {
 fn test_schema_validates_linux_isolate() {
     let schema = load_schema();
     let validator = jsonschema::validator_for(&schema).expect("schema compiles");
-    let profile = json!({ "linux": { "isolate": { "network": true, "loopback": true, "ipc": true, "uts": false, "pts": true } } });
+    let profile = json!({ "linux": { "isolate": { "network": true, "loopback": true, "ipc": true, "uts": false, "pts": true, "shm": true } } });
     validator
         .validate(&profile)
         .unwrap_or_else(|e| panic!("linux.isolate should validate: {e}"));

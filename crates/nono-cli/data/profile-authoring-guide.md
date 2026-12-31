@@ -1215,6 +1215,17 @@ Use `pts` to let the session create terminals (`script`, Python's `pty`, tests o
 
 Without `pts`, the same grants open every terminal of the user. It does not need `mounts`, and has the same two restrictions as `read_only`.
 
+Use `shm` for programs that need shared memory or named semaphores (Python's `multiprocessing.Pool`, PyTorch data loaders) without reaching those of other programs. It mounts a new, empty `/dev/shm`; grant it:
+
+```json
+{
+  "filesystem": { "allow": ["/dev/shm"] },
+  "linux": { "isolate": { "shm": true } }
+}
+```
+
+Without `shm`, the same grant opens the shared memory of every program of the user. It has the same restrictions as `pts`.
+
 Network isolation does not block pathname Unix sockets (such as `/run/docker.sock`); use `mounts` to hide them or `linux.af_unix_mediation` to mediate them. Any filesystem grant beneath a mask is re-bound, so a read grant of a directory under `$XDG_RUNTIME_DIR` makes every socket in it connectable.
 
 #### Linux

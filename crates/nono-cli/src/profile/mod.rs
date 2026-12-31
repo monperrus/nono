@@ -2633,6 +2633,11 @@ pub struct LinuxIsolateConfig {
     /// Implies a mount namespace, but not the masks of `mounts`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pts: bool,
+    /// Private shared memory: a new, empty `/dev/shm`, so that a grant of it
+    /// reaches only shared memory and named semaphores the session creates.
+    /// Implies a mount namespace, but not the masks of `mounts`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shm: bool,
 }
 
 impl LinuxIsolateConfig {
@@ -2647,13 +2652,14 @@ impl LinuxIsolateConfig {
             && self.extra_masks.is_empty()
             && self.read_only.is_empty()
             && !self.pts
+            && !self.shm
     }
 
     /// Whether the session needs its own mount namespace.
     #[cfg(target_os = "linux")]
     #[must_use]
     pub fn needs_mount_namespace(&self) -> bool {
-        self.mounts || !self.read_only.is_empty() || self.pts
+        self.mounts || !self.read_only.is_empty() || self.pts || self.shm
     }
 
     /// OR-merge: the result requests every namespace either side requests,
@@ -2669,6 +2675,7 @@ impl LinuxIsolateConfig {
             extra_masks: dedup_append(&self.extra_masks, &other.extra_masks),
             read_only: dedup_append(&self.read_only, &other.read_only),
             pts: self.pts || other.pts,
+            shm: self.shm || other.shm,
         }
     }
 
@@ -2684,6 +2691,7 @@ impl LinuxIsolateConfig {
             (self.mounts, "mounts"),
             (!self.read_only.is_empty(), "read_only"),
             (self.pts, "pts"),
+            (self.shm, "shm"),
         ]
         .into_iter()
         .filter_map(|(on, label)| on.then_some(label))
@@ -8444,6 +8452,15 @@ mod tests {
         };
         assert!(!pts.is_empty(), "pts alone requests isolation");
         assert!(pts.merge(both).pts, "no layer can drop pts");
+        let shm = LinuxIsolateConfig {
+            shm: true,
+            ..Default::default()
+        };
+        assert!(!shm.is_empty(), "shm alone requests isolation");
+        assert!(
+            shm.merge(LinuxIsolateConfig::default()).shm,
+            "no layer can drop shm"
+        );
         assert_eq!(
             merged.linux.isolate.extra_masks,
             vec!["/opt/a.sock", "/opt/b.sock", "/opt/c.sock"],

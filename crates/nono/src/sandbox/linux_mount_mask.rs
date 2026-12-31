@@ -26,6 +26,10 @@
 //! `devpts` instance over `/dev/pts`, with its own `ptmx` over `/dev/ptmx`. It
 //! holds only the terminals that the child creates.
 //!
+//! Private shared memory ([`PreparedMountMask::with_private_shm`]) is a new,
+//! empty `tmpfs` over `/dev/shm`, where `shm_open(3)` and `sem_open(3)` create
+//! their files.
+//!
 //! Preparation ([`PreparedMountMask::prepare`]) runs in the parent and may
 //! allocate. It validates every path, records the inode it must still be when
 //! the child opens it, orders the operations, and drops operations that would
@@ -75,6 +79,9 @@ const MOUNTPOINT_DIR_MODE: libc::mode_t = 0o755;
 const MOUNTPOINT_FILE_MODE: libc::mode_t = 0o600;
 const DEV_PTS: &str = "/dev/pts";
 const DEV_PTMX: &str = "/dev/ptmx";
+const DEV_SHM: &str = "/dev/shm";
+/// Mode of the private `/dev/shm`, as on the host.
+const DEV_SHM_MODE: &std::ffi::CStr = c"1777";
 /// Upper bound on operations, so failure records can carry an index in u16.
 const MAX_OPERATIONS: usize = 4096;
 
@@ -315,12 +322,19 @@ enum OperationKind {
     PrivatePts,
     /// The `ptmx` of the new instance over `/dev/ptmx`. Follows `PrivatePts`.
     PrivatePtmx,
+    /// A new, empty tmpfs over `/dev/shm`. Its `mode=`.
+    PrivateShm { mode: CString },
 }
 
 impl OperationKind {
     /// Whether the operation is part of the private terminals.
     fn is_private_pts(&self) -> bool {
         matches!(self, Self::PrivatePts | Self::PrivatePtmx)
+    }
+
+    /// Whether the operation is the private shared memory.
+    fn is_private_shm(&self) -> bool {
+        matches!(self, Self::PrivateShm { .. })
     }
 
     /// Whether the operation hides the host contents at its path.
@@ -654,6 +668,47 @@ impl PreparedMountMask {
         self.operations.iter().any(|op| op.kind.is_private_pts())
     }
 
+    /// Give the child shared memory of its own: a new, empty tmpfs over
+    /// `/dev/shm`, after every other operation. It has the kernel's default
+    /// size limit, like the host's, and is freed with the child's namespace.
+    ///
+    /// The host's shared memory and named semaphores, of every program of the
+    /// user, are then not reachable by path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `/dev/shm` is not a directory, or if a mask hides
+    /// it. Never skipped: the host's shared memory would stay reachable.
+    pub fn with_private_shm(mut self) -> Result<Self> {
+        let shm = Path::new(DEV_SHM);
+        if self.masked_paths().any(|mask| shm.starts_with(mask)) {
+            return Err(NonoError::SandboxInit(format!(
+                "cannot create private shared memory: a mask hides {DEV_SHM}"
+            )));
+        }
+        let identity = inspect_required(shm)?;
+        if !identity.is_dir {
+            return Err(NonoError::SandboxInit(format!(
+                "cannot create private shared memory: {DEV_SHM} is not a directory"
+            )));
+        }
+        self.operations.push(Operation {
+            path: shm.to_path_buf(),
+            target: c_path(shm)?,
+            identity,
+            kind: OperationKind::PrivateShm {
+                mode: DEV_SHM_MODE.to_owned(),
+            },
+        });
+        Ok(self)
+    }
+
+    /// Whether the plan gives the child shared memory of its own.
+    #[must_use]
+    pub fn has_private_shm(&self) -> bool {
+        self.operations.iter().any(|op| op.kind.is_private_shm())
+    }
+
     /// Whether the plan applies nothing.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -692,7 +747,8 @@ impl PreparedMountMask {
             .iter()
             .filter(|op| !matches!(op.kind, OperationKind::Rebind { .. }))
             .map(|op| {
-                let is_mask = op.kind.hides() || op.kind.is_private_pts();
+                let is_mask =
+                    op.kind.hides() || op.kind.is_private_pts() || op.kind.is_private_shm();
                 (op.path.as_path(), is_mask)
             })
     }
@@ -748,6 +804,7 @@ impl PreparedMountMask {
                 OperationKind::PrivatePts | OperationKind::PrivatePtmx => {
                     "mounting private terminals over"
                 }
+                OperationKind::PrivateShm { .. } => "mounting private shared memory over",
             })
     }
 
@@ -831,6 +888,7 @@ impl PreparedMountMask {
                 OperationKind::Pin => bind_onto_itself(op, 0),
                 OperationKind::PrivatePts => private_pts(op),
                 OperationKind::PrivatePtmx => private_ptmx(op),
+                OperationKind::PrivateShm { mode } => mask_directory(op, mode, None, None),
             };
             if let Err((step, errno)) = step {
                 result = Err(RawMountMaskError::new(step, index as u16, errno));
@@ -1635,6 +1693,19 @@ mod tests {
                 .expect_err(expected);
             assert!(error.to_string().contains(expected), "{error}");
         }
+    }
+
+    #[test]
+    fn private_shared_memory_is_a_boundary_and_never_dropped() {
+        let shm = Path::new(DEV_SHM);
+        let plan = PreparedMountMask::prepare(&[], &[])
+            .and_then(PreparedMountMask::with_private_shm)
+            .expect("plan");
+        assert!(plan.has_private_shm() && !plan.has_private_pts());
+        assert_eq!(plan.boundary_paths().collect::<Vec<_>>(), [(shm, true)]);
+        PreparedMountMask::prepare(&[MountMask::new(shm)], &[])
+            .and_then(PreparedMountMask::with_private_shm)
+            .expect_err("a mask hides it");
     }
 
     #[test]

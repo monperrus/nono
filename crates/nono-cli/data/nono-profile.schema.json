@@ -745,6 +745,11 @@
           "type": "boolean",
           "default": false,
           "description": "Give the session terminals of its own: a new, empty /dev/pts with its own /dev/ptmx, in a new user + mount namespace. Grants of /dev/pts and /dev/ptmx, which are still needed to create terminals, then reach only terminals that the session creates, and never those of other sessions. The session keeps the terminal it starts in, but not its name. Commands of command_policies share the private terminals. Cannot be combined with security.capability_elevation, or with mounts together with command_policies."
+        },
+        "shm": {
+          "type": "boolean",
+          "default": false,
+          "description": "Give the session shared memory of its own: a new, empty /dev/shm, in a new user + mount namespace. A grant of /dev/shm, which is still needed to use it, then reaches only the shared memory and named semaphores that the session creates, and never those of other programs. It has the kernel's default size limit and is freed with the session. Commands of command_policies share it. Cannot be combined with security.capability_elevation, or with mounts together with command_policies."
         }
       }
     },

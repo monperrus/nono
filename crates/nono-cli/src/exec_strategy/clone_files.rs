@@ -53,8 +53,8 @@ pub(crate) struct SessionNamespaces {
     pub(crate) user: OwnedFd,
     /// Joined by proxy-routed commands.
     pub(crate) net: Option<OwnedFd>,
-    /// Joined by every command, so `linux.isolate.read_only` and
-    /// `linux.isolate.pts` bind it too.
+    /// Joined by every command, so `linux.isolate.read_only`,
+    /// `linux.isolate.pts` and `linux.isolate.shm` bind it too.
     pub(crate) mnt: Option<OwnedFd>,
 }
 
@@ -561,7 +561,9 @@ pub(super) fn spawn(
         }
         let commands_share_mounts = config.tool_sandbox_runtime.is_some()
             && mount_mask.is_some_and(|plan| {
-                plan.read_only_paths().next().is_some() || plan.has_private_pts()
+                plan.read_only_paths().next().is_some()
+                    || plan.has_private_pts()
+                    || plan.has_private_shm()
             });
         let session_namespaces = if commands_join || commands_share_mounts {
             let open = |name: &str| {

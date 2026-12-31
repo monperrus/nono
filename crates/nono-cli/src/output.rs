@@ -563,7 +563,12 @@ pub fn print_isolation(isolate: &crate::profile::LinuxIsolateConfig, silent: boo
     } else {
         ""
     };
-    let detail = format!("user namespace{network}{mounts}{read_only}{pts}");
+    let shm = if isolate.shm {
+        "; shm: private /dev/shm"
+    } else {
+        ""
+    };
+    let detail = format!("user namespace{network}{mounts}{read_only}{pts}{shm}");
     eprintln!(
         "  {} {}",
         badge(" iso ", t.blue, BADGE_FG_DARK),

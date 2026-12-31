@@ -1975,6 +1975,8 @@ pub enum IsolateNamespace {
     Mounts,
     /// Private terminals: a new /dev/pts and /dev/ptmx.
     Pts,
+    /// Private shared memory: a new, empty /dev/shm.
+    Shm,
 }
 
 #[cfg(target_os = "linux")]
@@ -1991,6 +1993,7 @@ impl SandboxArgs {
             extra_masks: Vec::new(),
             read_only: Vec::new(),
             pts: has(IsolateNamespace::Pts),
+            shm: has(IsolateNamespace::Shm),
         }
     }
 }
